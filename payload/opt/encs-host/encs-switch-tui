@@ -3085,7 +3085,11 @@ class UI:
                 attr |= colour(r)
             self.s.addnstr(y + 1 + i, 2, fmt(r), w - 3, attr)
         if len(rows) > avail:
-            self.s.addnstr(y, w - 14, f"{self.sel+1}/{len(rows)}", 12, curses.A_DIM)
+            # Hard against the right edge: any further in and it covers the
+            # heading of the ports view's last column at 80 columns.
+            pos = f"{self.sel+1}/{len(rows)}"
+            self.s.addnstr(y, max(0, w - 1 - len(pos)), pos, len(pos),
+                           curses.A_DIM)
 
     def d_ports(self, y, h, w):
         lm = self.lag_map()

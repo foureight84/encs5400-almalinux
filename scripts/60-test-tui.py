@@ -1401,6 +1401,28 @@ def test_port_description_and_tls():
         t.curses.color_pair = orig_cp
     check("AP-office" in scr.lines[1] and "attached to" in scr.lines[0],
           "the description is readable at 80 columns")
+    # A full switch does not fit beside the detail pane at 24 rows, so the
+    # row counter is drawn on the heading line. It must not cover "desc".
+    full = ui.data["ports"]
+    ui.data["ports"] = full + [dict(full[1], interfaceName=n) for n in
+                               ["gi3", "gi4", "gi5", "gi6", "gi7", "te1",
+                                "te2", "te3", "te4", "LAG1", "LAG2", "LAG3",
+                                "LAG4"]]
+    spans = []
+    ui.sel = len(ui.data["ports"]) - 1
+    scr.addnstr = lambda y, x, s, n, attr=0: spans.append((y, x, s[:n]))
+    t.curses.color_pair = lambda n: 0
+    try:
+        ui.d_ports(3, 12, 80)
+    finally:
+        t.curses.color_pair = orig_cp
+        del scr.addnstr
+    (_, hx, hs), (_, cx, cs) = [s for s in spans if s[0] == 3]
+    check(cs == "16/16" and hx + hs.index("desc") + 4 < cx
+          and cx + len(cs) < 80,
+          "the row counter does not cover the desc heading at 80 columns")
+    ui.data["ports"], ui.sel, ui.top = full, 0, 0
+
     check("mac" not in scr.lines[0] and "00:" not in scr.lines[1],
           "a MAC that does not fit whole is left out, not cut")
 

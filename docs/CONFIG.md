@@ -391,8 +391,9 @@ stripped before the request goes out — the switch then returns an empty
 connections without sending `close_notify`, which curl on OpenSSL 3 (Proxmox 9 /
 Debian 13) treats as an error even though the whole reply arrived.
 `encs-switch-api` handles this by setting `IgnoreUnexpectedEOF` for its own
-`curl` calls only, unless you have already set `OPENSSL_CONF`. The TUI is not
-affected. For raw `curl`, point `OPENSSL_CONF` at a file like the one
+`curl` calls only, unless you have already set `OPENSSL_CONF`. Its config
+replaces the system `openssl.cnf` for those calls, so if you rely on custom TLS
+settings there, set `OPENSSL_CONF` to a file with both. The TUI is not affected. For raw `curl`, point `OPENSSL_CONF` at a file like the one
 `encs-switch-api` writes; do not edit the system-wide `openssl.cnf`.
 
 **The credentials reset on every cold boot.** They are `cisco`/`cisco`, the ROS

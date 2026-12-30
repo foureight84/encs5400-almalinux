@@ -45,6 +45,9 @@ trap cleanup EXIT
 # daemon as a fatal unexpected-EOF error (curl exit 56) even after a complete
 # HTTP 200 response. Scope IgnoreUnexpectedEOF to this script's curl calls
 # when curl is linked against OpenSSL 3+, leaving OpenSSL 1.1.1 unaffected.
+# This file REPLACES the system openssl.cnf for those calls. If the host needs
+# its own TLS settings to reach the switch, set OPENSSL_CONF to a file with
+# those plus the Options line below, and it is used as is.
 if [ -z "${OPENSSL_CONF:-}" ] &&
    [[ $(curl -V 2>/dev/null) =~ OpenSSL/([3-9]|[1-9][0-9]+)\. ]]; then
     OSSL_CONF=$(mktemp)
