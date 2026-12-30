@@ -1413,6 +1413,13 @@ themselves being `adminState=2` (shut). A bare bootstrap therefore yields a swit
 neither forwards nor powers anything until both are enabled — which is what Cisco's
 `switch_init.xml` did and we do not. Both belong in the replay set (`encs-switch-tui --save`).
 
+**CDP vs. LLDP power negotiation (user report, Cisco 3802 APs, 2026-12-30 — NOT reproduced
+here):** CDP (`CDPInterfaceList`) defaults to enabled (`enbl=1`) on every port. The report is that
+the switch's CDP implementation is incomplete and takes precedence over LLDP, so the AP never
+negotiates full power. Suggested workaround: CDP off on the AP's port (`47-cdp-ports.xml`), LLDP
+left on. Cisco lists the 3800 at 30 W (802.3at) and says CDP *or* LLDP must stay enabled to
+negotiate above 802.3af. Whether this firmware's LLDP actually grants the power is unmeasured.
+
 ## 8l. Management tooling
 
 Three tools, all stdlib-only Python/bash, shipped **inside the VM image at `/opt/encs-host/`** but

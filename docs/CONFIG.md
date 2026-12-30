@@ -293,6 +293,13 @@ delete both, replay — VLAN and membership both come back identical.
 Only the `gi` front ports are PoE-capable. 802.3bt has been confirmed working
 on real hardware.
 
+> **Cisco APs stuck on low power (user report, 3802; not reproduced here):**
+> CDP is on by default on every port. The report is that the AP prefers this
+> firmware's incomplete CDP over LLDP and never negotiates full power. If you
+> see that, try CDP off on the AP's port (`TAB` → `lldp` → `SPACE`) and save,
+> so `47-cdp-ports.xml` replays it. Leave LLDP on: Cisco says an AP that needs
+> more than 802.3af must have CDP or LLDP to negotiate it.
+
 ---
 
 ## What NFVIS could do that this cannot
@@ -379,6 +386,14 @@ Values the TUI translates for you, for when you are reading raw XML.
 call the API with raw `curl`, `{VLANList}` gets expanded and the braces are
 stripped before the request goes out — the switch then returns an empty
 `ActionStatus` and you will chase it for hours. Use `curl -g`, or quote it.
+
+**`unexpected eof while reading` (curl exit 56).** The switch closes TLS
+connections without sending `close_notify`, which curl on OpenSSL 3 (Proxmox 9 /
+Debian 13) treats as an error even though the whole reply arrived.
+`encs-switch-api` handles this by setting `IgnoreUnexpectedEOF` for its own
+`curl` calls only, unless you have already set `OPENSSL_CONF`. The TUI is not
+affected. For raw `curl`, point `OPENSSL_CONF` at a file like the one
+`encs-switch-api` writes; do not edit the system-wide `openssl.cnf`.
 
 **The credentials reset on every cold boot.** They are `cisco`/`cisco`, the ROS
 firmware default. A changed password lives in RAM like everything else. This is

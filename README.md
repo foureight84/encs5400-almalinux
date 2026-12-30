@@ -198,6 +198,15 @@ Switching an existing VM between the two is one line each way — the disk
 does not change: `qm set 900 --bios seabios --delete efidisk0 --memory 256`,
 or `qm set 900 --bios ovmf --efidisk0 local-lvm:0,efitype=4m,pre-enrolled-keys=0 --memory 384`.
 
+**Only for images built with 0.2.4 or later.** Older ones have no `biosboot`
+partition and so no BIOS GRUB; do not switch those to SeaBIOS. Either build a
+new image and import it as a new VM, or stay on OVMF and just lower the
+memory: `qm set 900 --memory 512`. The switch config is on the host in
+`/etc/encs-switch`, not in the VM, so save it (`encs-switch-tui --save`)
+before replacing the VM. To check which image you have, run
+`lsblk -rno PARTTYPE | grep -i 21686148` in the VM: no output means there is
+no BIOS boot partition, so it is an older image.
+
 Two things that will otherwise waste your afternoon:
 
 - **SMBIOS must be base64.** `switch-confd` gates on

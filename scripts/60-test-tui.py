@@ -1335,6 +1335,198 @@ def test_curses_render():
             check(False, f"drawing failed at {rows}x{cols}:\n{tail}")
 
 
+def test_port_description_and_tls():
+    print("port descriptions and switch TLS context")
+    import ssl as _ssl
+
+    sw = t.Switch()
+    if hasattr(_ssl, "OP_IGNORE_UNEXPECTED_EOF"):
+        check(bool(sw.ctx.options & _ssl.OP_IGNORE_UNEXPECTED_EOF),
+              "Switch SSL context sets OP_IGNORE_UNEXPECTED_EOF")
+    else:
+        print("  skip OP_IGNORE_UNEXPECTED_EOF unavailable on this Python")
+
+    class _Scr:
+        def __init__(self):
+            self.lines = []
+
+        def addnstr(self, y, x, s, n, attr=0):
+            self.lines.append(s[:n])
+
+        def hline(self, y, x, ch, n):
+            pass
+
+    scr = _Scr()
+    fake = FakeSwitch()
+    ui = headless_ui(fake)
+    ui.s = scr
+    ui.view = "ports"
+    ui.sel = ui.top = 0
+    ui.data["ports"] = [
+        {"interfaceName": "gi0", "linkState": "1", "adminState": "1",
+         "mediaType": "1", "speedOper": "1000", "duplexOperMode": "2",
+         "MACAddress": "00:11:22:33:44:55", "LAGID": "0", "LACPEnabled": "0",
+         "interfaceDescription": "AP-office"},
+        {"interfaceName": "gi1", "linkState": "2", "adminState": "2",
+         "mediaType": "1", "speedOper": "0", "duplexOperMode": "4",
+         "MACAddress": "00:11:22:33:44:56", "LAGID": "0", "LACPEnabled": "0",
+         "interfaceDescription": ""},
+        {"interfaceName": "gi2", "linkState": "2", "adminState": "2",
+         "mediaType": "1", "speedOper": "0", "duplexOperMode": "4",
+         "MACAddress": "00:11:22:33:44:57", "LAGID": "0", "LACPEnabled": "0"},
+    ]
+    orig_cp = t.curses.color_pair
+    t.curses.color_pair = lambda n: 0
+    try:
+        ui.d_ports(0, 20, 140)
+    finally:
+        t.curses.color_pair = orig_cp
+    head = scr.lines[0]
+    at = head.index("desc")
+    check(head.index("attached to") < at < head.index("mac"),
+          "ports table puts desc before the MAC")
+    check([ln[at:].split()[0] for ln in scr.lines[1:4]]
+          == ["AP-office", "-", "-"],
+          "ports table renders the description, '-' when empty or omitted")
+    check(scr.lines[1].endswith("00:11:22:33:44:55"),
+          "a wide terminal still shows the whole MAC")
+
+    # 80 columns is the normal case and the one that was missed: the column
+    # existed but started past the right-hand edge.
+    scr.lines.clear()
+    t.curses.color_pair = lambda n: 0
+    try:
+        ui.d_ports(0, 20, 80)
+    finally:
+        t.curses.color_pair = orig_cp
+    check("AP-office" in scr.lines[1] and "attached to" in scr.lines[0],
+          "the description is readable at 80 columns")
+    check("mac" not in scr.lines[0] and "00:" not in scr.lines[1],
+          "a MAC that does not fit whole is left out, not cut")
+
+    scr.lines.clear()
+    had_hline = hasattr(t.curses, "ACS_HLINE")
+    orig_hline = getattr(t.curses, "ACS_HLINE", None)
+    t.curses.ACS_HLINE = ord("-")
+    try:
+        ui.draw_detail(0, 20, 140)
+        check(any("desc AP-office" in ln for ln in scr.lines),
+              "ports detail pane renders interfaceDescription")
+
+        scr.lines.clear()
+        ui.sel = 1
+        ui.draw_detail(0, 20, 140)
+        check(not any("  desc " in ln for ln in scr.lines),
+              "ports detail pane omits desc line when empty")
+
+        scr.lines.clear()
+        ui.sel = 2
+        ui.draw_detail(0, 20, 140)
+        check(not any("  desc " in ln for ln in scr.lines),
+              "ports detail pane omits desc line when key is omitted")
+
+        # The fullest pane: description, idle warning and a LAG that cannot
+        # join. h - 12 is where draw() puts the pane on the ports view.
+        scr.lines.clear()
+        ui.sel = 0
+        ui.rx_idle = lambda n: True
+        ui.lag_map = lambda: {"gi0": ("LAG1", "3")}
+        ui.draw_detail(24 - 12, 24, 80)
+        check(scr.lines[-1].endswith("Still saved and replayed."),
+              "the fullest detail pane fits at 24x80")
+    finally:
+        if had_hline:
+            t.curses.ACS_HLINE = orig_hline
+        else:
+            delattr(t.curses, "ACS_HLINE")
+
+
+def test_api_client_tls():
+    """Run encs-switch-api against a server that closes like the switch does.
+
+    No close_notify and no Content-Length: curl on OpenSSL 3 exits 56 on that
+    unless the script relaxes it. Where curl uses another TLS library this
+    only proves the script still works, which is worth having too.
+    """
+    print("encs-switch-api over TLS")
+    import shutil
+    import socket
+    import ssl as _ssl
+    import subprocess
+    import tempfile
+    import threading
+
+    if not (shutil.which("curl") and shutil.which("openssl")):
+        print("  skip needs curl and openssl")
+        return
+    api = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..",
+                       "payload", "opt", "encs-host", "encs-switch-api")
+    with tempfile.TemporaryDirectory() as d:
+        crt, key = os.path.join(d, "c.pem"), os.path.join(d, "k.pem")
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048",
+                        "-nodes", "-keyout", key, "-out", crt, "-days", "2",
+                        "-subj", "/CN=switch"], check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        ctx = _ssl.SSLContext(_ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(crt, key)
+        srv = socket.create_server(("127.0.0.1", 0))
+        seen, with_length = [], [False]
+
+        def serve():
+            while True:
+                try:
+                    c, _ = srv.accept()
+                except OSError:
+                    return
+                try:
+                    c.settimeout(10)
+                    s = ctx.wrap_socket(c, server_side=True)
+                    req = b""
+                    while b"\r\n\r\n" not in req:
+                        chunk = s.recv(4096)
+                        if not chunk:
+                            break
+                        req += chunk
+                    seen.append(req.split(b"\r\n")[0].decode())
+                    body = b"<statusString>OK</statusString>"
+                    head = b"HTTP/1.1 200 OK\r\nsessionID: abc\r\n"
+                    if with_length[0]:
+                        head += b"Content-Length: %d\r\n" % len(body)
+                    s.sendall(head + b"Connection: close\r\n\r\n" + body)
+                    # Close the TCP socket underneath TLS: no close_notify.
+                    socket.socket(fileno=s.detach()).close()
+                except OSError:
+                    c.close()
+
+        threading.Thread(target=serve, daemon=True).start()
+        tmp = os.path.join(d, "tmp")
+        os.mkdir(tmp)
+        env = {k: v for k, v in os.environ.items() if k != "OPENSSL_CONF"}
+        env.update(SW_IP="127.0.0.1:%d" % srv.getsockname()[1], TMPDIR=tmp)
+
+        def run():
+            return subprocess.run(["bash", api, "get", "{VLANList}"], env=env,
+                                  stdout=subprocess.PIPE, timeout=60,
+                                  stderr=subprocess.PIPE)
+        try:
+            r = run()
+            check(r.returncode == 0 and b"OK" in r.stdout,
+                  "a reply that ends without close_notify is accepted: "
+                  + r.stderr.decode("utf8", "replace")[:200])
+            check(any("action=logout" in s for s in seen),
+                  "the session is logged out")
+            # With OPENSSL_CONF already set the script adds no override; a
+            # successful call must still exit 0 on that path.
+            conf = os.path.join(d, "own.cnf")
+            open(conf, "w").close()
+            env["OPENSSL_CONF"], with_length[0] = conf, True
+            check(run().returncode == 0,
+                  "success exits 0 when no override is applied")
+            check(os.listdir(tmp) == [], "no temp files are left behind")
+        finally:
+            srv.close()
+
+
 def test_spec_keys():
     print("key bindings")
     seen = {}
@@ -1367,7 +1559,8 @@ def main():
                test_config_defaults_are_not_saved,
                test_config_extended_roundtrip,
                test_everything_writable_is_replayed, test_vnet_view,
-               test_menu, test_spec_keys,
+               test_menu, test_port_description_and_tls,
+               test_api_client_tls, test_spec_keys,
                test_curses_render):
         fn()
     print(f"\n{CHECKS[0]} checks, {len(FAILURES)} failed")

@@ -505,6 +505,13 @@ class Switch:
         self.ctx = ssl.create_default_context()
         self.ctx.check_hostname = False
         self.ctx.verify_mode = ssl.CERT_NONE
+        # The switch closes TLS connections without sending close_notify.
+        # That breaks curl on OpenSSL 3 (see encs-switch-api) but not this
+        # client: Python's ssl already treats such an EOF as end of data.
+        # Set explicitly so that does not rest on a library default, and only
+        # on the switch context - --update stays strict for GitHub.
+        if hasattr(ssl, "OP_IGNORE_UNEXPECTED_EOF"):
+            self.ctx.options |= ssl.OP_IGNORE_UNEXPECTED_EOF
 
     def login(self):
         url = (f"https://{self.ip}/System.xml?action=login"
@@ -2456,6 +2463,13 @@ timed, and CDP can be turned on, but this firmware exposes nothing that
 answers "what is plugged into GE1/3". confd only ever touched
 LLDPGlobalSetting and LLDPInterfaceList.
 
+POE + CDP. One user reports that Cisco 3802 APs never negotiate full power
+while CDP is on, which is the default on every port: the AP prefers this
+firmware's incomplete CDP over LLDP. Not reproduced here. If an AP stays on
+low power, try CDP off on its port in TAB -> lldp (SPACE), and leave LLDP
+on - Cisco APs need one of the two to ask for more than 802.3af. Save, and
+it persists in 47-cdp-ports.xml.
+
 MSTP INSTANCES. The client can write them (region, revision, instance
 priorities, instance-to-VLAN maps) but there is no view - MSTP on an
 eight-port edge switch with one VLAN region is not worth the screen. Use
@@ -2974,15 +2988,17 @@ class UI:
             if peer:
                 head += f"  ->  this host's {peer}"
             st = self.data.get("portstats", {}).get(n, {})
-            out = [head,
-                   f"  link {LINK.get(r['linkState'],'?')}   "
-                   f"admin {ADMIN.get(r['adminState'],'?')}   "
-                   f"{r['speedOper']} Mb/s {DUPLEX.get(r['duplexOperMode'],'-')}   "
-                   f"media {media_label(n, r['mediaType'])}",
-                   f"  mac  {r['MACAddress']}"
-                   + (f"   rx {st.get('receiveUnicastPacketCount','?')} pkts"
-                      f"   tx {st.get('transmitUnicastPacketCount','?')} pkts"
-                      if st else "")]
+            out = [head]
+            if r.get("interfaceDescription"):
+                out.append(f"  desc {r['interfaceDescription']}")
+            out += [f"  link {LINK.get(r['linkState'],'?')}   "
+                    f"admin {ADMIN.get(r['adminState'],'?')}   "
+                    f"{r['speedOper']} Mb/s {DUPLEX.get(r['duplexOperMode'],'-')}   "
+                    f"media {media_label(n, r['mediaType'])}",
+                    f"  mac  {r['MACAddress']}"
+                    + (f"   rx {st.get('receiveUnicastPacketCount','?')} pkts"
+                       f"   tx {st.get('transmitUnicastPacketCount','?')} pkts"
+                       if st else "")]
             if r["linkState"] == "1" and self.rx_idle(n):
                 # "Idle" means no UNICAST, which is not the same as no
                 # traffic. Measured on hardware 2026-08-12: a PoE access
@@ -3019,10 +3035,10 @@ class UI:
                     out.append("  inactive: in the group but not forwarding. "
                                "Usually the far end is not bundling this port.")
                 elif st == "3":
-                    out.append("  not candidate: configured, but cannot join "
-                               "yet - a shut or link-down port")
-                    out.append("  cannot run LACP. It is still saved and will "
-                               "be replayed.")
+                    # One line: with a description and the idle warning
+                    # above it, a second one would fall off the pane.
+                    out.append("  not candidate: shut or link-down, so no "
+                               "LACP yet. Still saved and replayed.")
             if r["adminState"] == "2":
                 out.append("  DISABLED - you have not enabled this port, so "
                            "it will not pass traffic. SPACE enables it.")
@@ -3097,19 +3113,32 @@ class UI:
                 return "UP idle"
             return s
 
+        def desc(r):
+            return r.get("interfaceDescription") or "-"
+
+        # The description has to be readable at 80 columns, so it comes before
+        # the MAC, and the MAC is only drawn where it fits whole - the detail
+        # pane has it at any width.
+        rows = self.rows()
+        aw = max([len("attached to")] + [len(v) for v in pm.values()]) + 2
+        dw = max([len("desc")] + [len(desc(r)) for r in rows]) + 2
+        mac_fits = 52 + aw + dw + 17 <= w - 3
+
         self._list(
             y, h, w,
-            f"{'port':7}{'panel':7}{'link':9}{'admin':7}{'speed':8}{'media':10}"
-            f"{'lag':9}{'attached to':16}mac",
-            lambda r: (f"{r['interfaceName']:7}"
+            f"{'port':6}{'panel':7}{'link':8}{'admin':6}{'speed':7}{'media':10}"
+            f"{'lag':8}{'attached to':{aw}}{'desc':{dw}}"
+            + ("mac" if mac_fits else ""),
+            lambda r: (f"{r['interfaceName']:6}"
                        f"{panel_label(r['interfaceName']):7}"
-                       f"{link_col(r):9}{ADMIN.get(r['adminState'],'?'):7}"
-                       f"{r['speedOper']:8}"
+                       f"{link_col(r):8}{ADMIN.get(r['adminState'],'?'):6}"
+                       f"{r['speedOper']:7}"
                        f"{media_label(r['interfaceName'], r['mediaType']):10}"
-                       f"{lag_col(r):9}"
-                       f"{pm.get(r['interfaceName'], '-'):16}"
-                       f"{r['MACAddress']}"),
-            self.rows(),
+                       f"{lag_col(r):8}"
+                       f"{pm.get(r['interfaceName'], '-'):{aw}}"
+                       f"{desc(r):{dw}}"
+                       + (r["MACAddress"] if mac_fits else "")),
+            rows,
             # Green only when the link is up AND something is arriving on it.
             # Yellow for trained-but-silent, which used to look identical to a
             # working port and is exactly how te1 gets mistaken for in-use.
