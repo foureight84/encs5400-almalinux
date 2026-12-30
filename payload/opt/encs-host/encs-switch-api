@@ -29,6 +29,34 @@ CURL=(curl -skg --max-time 20)
 usage(){ sed -n '2,20p' "$0" | sed 's/^# \?//'; exit 1; }
 [ $# -ge 1 ] || usage
 
+OSSL_CONF=""
+SID=""
+cleanup() {
+    if [ -n "${SID}" ]; then
+        "${CURL[@]}" -H "sessionid: ${SID}" "https://${SW_IP}/System.xml?action=logout" >/dev/null 2>&1 || true
+    fi
+    [ -n "${OSSL_CONF}" ] && rm -f "$OSSL_CONF"
+}
+trap cleanup EXIT
+
+# OpenSSL 3.x treats missing TLS close_notify from the switch's GoAhead-Webs
+# daemon as a fatal unexpected-EOF error (curl exit 56) even after a complete
+# HTTP 200 response. Scope IgnoreUnexpectedEOF to this script's curl calls
+# when curl is linked against OpenSSL 3+, leaving OpenSSL 1.1.1 unaffected.
+if [ -z "${OPENSSL_CONF:-}" ] && curl -V 2>/dev/null | grep -qE 'OpenSSL/[3-9]\.'; then
+    OSSL_CONF=$(mktemp)
+    cat > "$OSSL_CONF" <<'EOF'
+openssl_conf = openssl_init
+[openssl_init]
+ssl_conf = ssl_sect
+[ssl_sect]
+system_default = system_default_sect
+[system_default_sect]
+Options = IgnoreUnexpectedEOF
+EOF
+    export OPENSSL_CONF="$OSSL_CONF"
+fi
+
 login() {
     local hdr body sid
     hdr=$(mktemp)
@@ -58,7 +86,6 @@ login() {
 }
 
 SID=$(login)
-trap '"${CURL[@]}" -H "sessionid: ${SID}" "https://${SW_IP}/System.xml?action=logout" >/dev/null 2>&1 || true' EXIT
 
 case "$1" in
     get)  [ $# -eq 2 ] || usage
