@@ -10,6 +10,10 @@
 # The version comes from VERSION in encs-switch-tui - that is the single
 # source of truth, and it is what --update compares against. Bump it there.
 #
+# A version ending in -rcN is published as a GitHub pre-release. --update asks
+# for the "latest" release, which never is one, so only people who install it
+# by hand get it - and they are offered the final release when it comes out.
+#
 # ONLY our own code ships here. Nothing extracted from a Cisco ISO is in
 # either tarball (the builder extracts it from the ISO you supply, at build
 # time), so a release carries no proprietary material.
@@ -30,6 +34,8 @@ TUI="$BUNDLE/encs-switch-tui"
 VER=$(sed -n 's/^VERSION = "\(.*\)"$/\1/p' "$TUI" | head -1)
 [ -n "$VER" ] || die "could not read VERSION from $TUI"
 TAG="v$VER"
+PRE=""
+case "$VER" in *-rc*) PRE=1 ;; esac
 NAME="encs-host-$VER"
 OUT="$ROOT/out"
 STAGE="$OUT/$NAME"
@@ -179,6 +185,21 @@ say "Tagging $TAG"
 git -C "$ROOT" tag -a "$TAG" -m "encs-host $VER"
 git -C "$ROOT" push origin "$TAG"
 
+HOWTO="Install or upgrade an existing host:
+
+    encs-switch-tui --update"
+[ -n "$PRE" ] && HOWTO="**Release candidate, for testing.** \`--update\` does not install this one. On the
+hypervisor, as root:
+
+    V=$VER
+    curl -fsSLO https://github.com/foureight84/encs5400-almalinux/releases/download/v\$V/encs-host-\$V.tar.gz
+    curl -fsSLO https://github.com/foureight84/encs5400-almalinux/releases/download/v\$V/SHA256SUMS
+    sha256sum -c SHA256SUMS --ignore-missing     # must print OK
+    tar xzf encs-host-\$V.tar.gz && cd encs-host-\$V
+    install -m 0755 encs-switch-tui encs-switch-api encs-switch-vnet /usr/local/sbin/
+
+Go back to the current release with \`encs-switch-tui --update --force\`."
+
 say "Creating the GitHub release"
 # A pre-0.2.4 --update takes the first .tar.gz asset it sees, and GitHub
 # lists assets by name - which is why the builder is "encs-image-builder"
@@ -186,12 +207,10 @@ say "Creating the GitHub release"
 gh release create "$TAG" "$TARBALL" "$BTARBALL" "$SUMS" \
     --repo "$(git -C "$ROOT" remote get-url origin \
               | sed -E 's#(git@github.com:|https://github.com/)##; s#\.git$##')" \
-    --title "encs-host $VER" \
+    --title "encs-host $VER" ${PRE:+--prerelease} \
     --notes "Hypervisor-side switch tools for the Cisco ENCS 5400.
 
-Install or upgrade an existing host:
-
-    encs-switch-tui --update
+$HOWTO
 
 First install: see README.md.
 

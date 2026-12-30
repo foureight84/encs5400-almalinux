@@ -1463,6 +1463,16 @@ def test_port_description_and_tls():
             delattr(t.curses, "ACS_HLINE")
 
 
+def test_version_order():
+    print("version ordering")
+    order = ["v0.1.9", "v0.1.10-rc1", "v0.1.10-rc2", "v0.1.10-rc10",
+             "v0.1.10", "v0.1.11-rc1", "v0.2.0"]
+    check(sorted(reversed(order), key=t._vtuple) == order,
+          "a release candidate sorts below its final release")
+    check(t._vtuple("v" + t.VERSION) == t._vtuple(t.VERSION),
+          "the tag and VERSION compare equal")
+
+
 def test_api_client_tls():
     """Run encs-switch-api against a server that closes like the switch does.
 
@@ -1582,7 +1592,7 @@ def main():
                test_config_extended_roundtrip,
                test_everything_writable_is_replayed, test_vnet_view,
                test_menu, test_port_description_and_tls,
-               test_api_client_tls, test_spec_keys,
+               test_api_client_tls, test_version_order, test_spec_keys,
                test_curses_render):
         fn()
     print(f"\n{CHECKS[0]} checks, {len(FAILURES)} failed")
