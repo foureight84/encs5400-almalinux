@@ -35,7 +35,9 @@ cleanup() {
     if [ -n "${SID}" ]; then
         "${CURL[@]}" -H "sessionid: ${SID}" "https://${SW_IP}/System.xml?action=logout" >/dev/null 2>&1 || true
     fi
-    [ -n "${OSSL_CONF}" ] && rm -f "$OSSL_CONF"
+    # An if, not &&: under set -e a false test as the last command here would
+    # turn a successful call into exit 1 wherever no override was needed.
+    if [ -n "${OSSL_CONF}" ]; then rm -f "$OSSL_CONF"; fi
 }
 trap cleanup EXIT
 
@@ -43,7 +45,8 @@ trap cleanup EXIT
 # daemon as a fatal unexpected-EOF error (curl exit 56) even after a complete
 # HTTP 200 response. Scope IgnoreUnexpectedEOF to this script's curl calls
 # when curl is linked against OpenSSL 3+, leaving OpenSSL 1.1.1 unaffected.
-if [ -z "${OPENSSL_CONF:-}" ] && curl -V 2>/dev/null | grep -qE 'OpenSSL/[3-9]\.'; then
+if [ -z "${OPENSSL_CONF:-}" ] &&
+   [[ $(curl -V 2>/dev/null) =~ OpenSSL/([3-9]|[1-9][0-9]+)\. ]]; then
     OSSL_CONF=$(mktemp)
     cat > "$OSSL_CONF" <<'EOF'
 openssl_conf = openssl_init
