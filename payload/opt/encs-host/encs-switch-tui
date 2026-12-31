@@ -74,7 +74,7 @@ CFG_DIR = os.environ.get("SW_CFG_DIR", "/etc/encs-switch")
 
 # Single source of truth for the version. scripts/release.sh reads this line
 # to name the tag and the tarball, so keep the literal on one line.
-VERSION = "0.2.5-rc1"
+VERSION = "0.2.5-rc2"
 
 # Where --update looks. Override for a fork or a test repo.
 GITHUB_REPO = os.environ.get("ENCS_REPO", "foureight84/encs5400-almalinux")
@@ -153,6 +153,37 @@ ALLOW_TE_SHUT = bool(os.environ.get("ENCS_ALLOW_TE_SHUT"))
 POE_ADMIN = {"1": "on", "2": "off"}
 POE_DETECT = {"1": "disabled", "2": "searching", "3": "DELIVERING",
               "4": "fault", "5": "test", "6": "other"}
+# negotiationProtocolOwner: who agreed the power with the device. The order is
+# the firmware's own label list; only 0 has been seen on hardware so far.
+POE_NEGO = {"1": "CDP", "2": "LLDP", "3": "CDP expired", "4": "LLDP expired"}
+
+
+def poe_class(raw):
+    """powerClassification -> the PoE class people know, 0 to 4 (or more).
+
+    The field is pethPsePortPowerClassifications from RFC 3621, which counts
+    from 1: class0(1), class1(2) ... class4(5). Shown raw until 0.2.5, one
+    too high. Seen on hardware: a port with nothing on it reads 1, and a
+    device reading 1 is allotted 13.0 W, which is class 0.
+    """
+    try:
+        return str(int(raw) - 1) if int(raw) > 0 else "?"
+    except ValueError:
+        return "?"
+
+
+def poe_negotiated(r):
+    """'25.5 W LLDP', or '' when nothing was negotiated."""
+    who = (r.get("negotiationProtocolOwner") or "0").strip()
+    if who == "0":
+        return ""
+    try:
+        watts = f"{int(r.get('negotiationAllocatedPower') or 0) / 1000:.1f} W "
+    except ValueError:
+        watts = ""
+    return watts + POE_NEGO.get(who, f"protocol {who}")
+
+
 ADDR_TYPE = {"1": "static", "2": "dynamic", "3": "dynamic", "4": "self"}
 
 PORT_ROLE = {
@@ -643,7 +674,9 @@ class Switch:
     def poe(self):
         return self._rows(self.get("PoEPSEInterfaceList"), "Interface",
                           ["interfaceName", "adminEnable", "detectionStatus",
-                           "powerClassification", "outputPower", "powerLimit"])
+                           "powerClassification", "outputPower", "powerLimit",
+                           "negotiationProtocolOwner",
+                           "negotiationAllocatedPower"])
 
     def vlans(self):
         return self._rows(self.get("VLANInterfaceMembershipTable"), "Entry",
@@ -777,12 +810,10 @@ class Switch:
     def set_poe_port(self, ifname, values):
         """Other PoE fields on one port - in practice, the power limit.
 
-        Cisco's templates also write priority, 4-pair and powered-device
-        class, but this firmware does not report those back: measured
-        2026-08-12, PoEPSEInterfaceList returns only adminEnable,
-        detectionStatus, interfaceName, outputPower, powerClassification
-        and powerLimit. Writing the others is accepted and unverifiable,
-        so treat powerLimit as the only useful field here.
+        Cisco's templates also write priority and 4-pair. The switch does
+        report those (powerPriority, fourPairForced - read on hardware
+        2026-12-31), but writing them has not been tested, so powerLimit is
+        the only one the UI offers.
         """
         values = dict(values)
         values["interfaceName"] = ifname
@@ -2466,17 +2497,15 @@ source, so the element names inside <IPv4Parameters> are unknown. Writing
 a guess would produce a rule the switch accepts and never matches, which is
 worse than not offering it. The ACL view says so if you select one.
 
-LLDP NEIGHBOURS. There is no neighbour table. LLDP can be turned on and
-timed, and CDP can be turned on, but this firmware exposes nothing that
-answers "what is plugged into GE1/3". confd only ever touched
-LLDPGlobalSetting and LLDPInterfaceList.
+LLDP AND CDP NEIGHBOURS. The switch has neighbour tables (CDPNeighborList,
+LLDPMEDNeighborList, LLDPNeighborDot3List) but there is no view for them
+yet. Read them with encs-switch-api.
 
-POE + CDP. One user reports that Cisco 3802 APs never negotiate full power
-while CDP is on, which is the default on every port: the AP prefers this
-firmware's incomplete CDP over LLDP. Not reproduced here. If an AP stays on
-low power, try CDP off on its port in TAB -> lldp (SPACE), and leave LLDP
-on - Cisco APs need one of the two to ask for more than 802.3af. Save, and
-it persists in 47-cdp-ports.xml.
+POE + CDP. A Cisco 3802 AP does not reach full power while CDP is on, which
+is the default on every port. Turn CDP off on its port in TAB -> lldp
+(SPACE), leave LLDP on tx+rx, then unplug the AP and plug it back in. A user
+confirmed this on their APs; why CDP fails is not known. The PoE view shows
+which protocol was used. Save, and it persists in 47-cdp-ports.xml.
 
 MSTP INSTANCES. The client can write them (region, revision, instance
 priorities, instance-to-VLAN maps) but there is no view - MSTP on an
@@ -3060,8 +3089,16 @@ class UI:
                 ow, lim = 0, 0
             out = [f"{r['interfaceName']}  PoE {POE_ADMIN.get(r['adminEnable'],'?')}",
                    f"  status {POE_DETECT.get(r['detectionStatus'],'?')}   "
-                   f"class {r['powerClassification']}   "
+                   f"class {poe_class(r['powerClassification'])}   "
                    f"drawing {ow:.1f} W of {lim:.1f} W limit"]
+            if r["detectionStatus"] == "3":
+                nego = poe_negotiated(r)
+                out.append(f"  negotiated: {nego}" if nego else
+                           "  negotiated: nothing - the device has not asked "
+                           "for power over CDP or LLDP")
+                if "CDP" in nego:
+                    out.append("  Cisco device short of power? Turn CDP off "
+                               "in TAB -> lldp, SPACE.")
             if r["adminEnable"] == "2":
                 out.append("  PoE disabled on this port. SPACE enables it.")
         elif self.view == "vlans":
@@ -3168,9 +3205,11 @@ class UI:
                 ow = lim = 0.0
             return (f"{r['interfaceName']:8}{POE_ADMIN.get(r['adminEnable'],'?'):7}"
                     f"{POE_DETECT.get(r['detectionStatus'],'?'):13}"
-                    f"{r['powerClassification']:7}{ow:>7.1f} W {lim:>7.1f} W")
+                    f"{poe_class(r['powerClassification']):7}"
+                    f"{ow:>7.1f} W {lim:>7.1f} W  {poe_negotiated(r) or '-'}")
         self._list(y, h, w,
-                   f"{'port':8}{'poe':7}{'status':13}{'class':7}{'draw':>9}{'limit':>10}",
+                   f"{'port':8}{'poe':7}{'status':13}{'class':7}{'draw':>9}{'limit':>10}"
+                   f"  negotiated",
                    f, self.rows(),
                    lambda r: curses.color_pair(C_OK) if r["adminEnable"] == "1" else 0)
 
@@ -5155,8 +5194,7 @@ def l3_summary(x):
 def lldp_summary(x):
     return [f"LLDP {ENABLED.get((x.get('LLDPEnabled') or '').strip(), '?')}"
             f"   advertise every {x.get('updateInterval', '?')}s"
-            f"   (this firmware exposes no neighbour table - "
-            f"nothing to list here)"]
+            f"   (neighbours are not shown here yet)"]
 
 
 def lacp_summary(x):

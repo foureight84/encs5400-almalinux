@@ -17,7 +17,7 @@ firmware on your machine to produce a bootable image.
 ```
 
 **Confirmed working on real hardware:** ASIC bootstrap, L2 forwarding, VLANs,
-MAC learning, 10 G backplane, and **802.3bt PoE** (a class-5 AP powered up and
+MAC learning, 10 G backplane, and **802.3at PoE+** (a class-4 AP powered up and
 linked over a port enabled purely through the API).
 
 **New here:** [Requirements](#requirements) → [Build the image](#build-the-image)
@@ -408,8 +408,9 @@ these screenshots.*
 
 ![PoE view](https://raw.githubusercontent.com/foureight84/encs5400-almalinux/main/docs/img/tui-poe.png)
 
-*PoE view — per-port state, class, draw and limit. 802.3bt has been confirmed
-working on real hardware.*
+*PoE view — per-port state, class, draw and limit; since 0.2.5 also what was
+negotiated over CDP or LLDP. The screenshot is older and shows each class one
+too high. No 802.3bt device has been tested.*
 
 Two columns that are easy to confuse: **`link`** is whether the PHY has a
 signal; **`admin`** is whether *you* have enabled the port (`UP` / `DOWN`,
@@ -449,7 +450,7 @@ and the table says which one applies.
 | Port mirroring (local SPAN) | `TAB` → mirror | **data plane** (copies counted) |
 | Static MAC entries, aging | `TAB` → staticmac | **on hardware** |
 | Storm control | `TAB` → storm | **on hardware** — rate limiting not measured |
-| LLDP / CDP advertisement | `TAB` → lldp | **on hardware** — no neighbour table exists |
+| LLDP / CDP advertisement | `TAB` → lldp | **on hardware** — neighbours are not shown yet |
 | LACP tuning — system/port priority, timeout | `TAB` → lacp | **on hardware** |
 | MAC ACLs — rules and port bindings | `TAB` → acl | **on hardware** — filtering not measured |
 | Spanning tree (STP/RSTP) | `TAB` → stp | **on hardware** per port — see the warning below |
@@ -869,7 +870,7 @@ Three of these are blocked on missing information rather than effort:
 | Area | Why |
 |---|---|
 | IPv4 ACL rules | `switch-confd` only ever built **MAC** ACLs. The element names inside `<IPv4Parameters>` appear nowhere in the extracted source, and a guessed rule is one the switch accepts and never matches. MAC ACLs are complete. |
-| LLDP neighbour table | Does not exist. confd touches only `LLDPGlobalSetting` and `LLDPInterfaceList`, so there is nothing that answers "what is plugged into GE1/3". LLDP can be enabled and timed; it cannot be read back. |
+| LLDP / CDP neighbours | The tables exist (`CDPNeighborList`, `LLDPMEDNeighborList`, `LLDPNeighborDot3List`) but have only been read empty, so their fields are unknown and there is no view yet. |
 | Remote SPAN | Needs a reflector port and a remote VLAN. Local SPAN works. |
 | MSTP instances | The client can write region, revision, instance priorities and instance→VLAN maps; there is no view. MSTP on an 8-port edge switch with one region is not worth the screen — use `encs-switch-api`. |
 | DSCP mutation/remark, per-port shaping, class/policy maps | The client can write all of them; there is no view. Reach them with `encs-switch-api`, or see [docs/CONFIG.md](docs/CONFIG.md#what-nfvis-could-do-that-this-cannot). |

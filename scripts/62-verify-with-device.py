@@ -159,7 +159,7 @@ def test_poe(sw, port, do_cycle, r):
         limit = int(pe.get("powerLimit", "0")) / 1000
     except ValueError:
         watts = limit = 0.0
-    finding(f"PoE class {pe.get('powerClassification', '?')}, "
+    finding(f"PoE class {t.poe_class(pe.get('powerClassification', ''))}, "
             f"drawing {watts:.1f} W of a {limit:.1f} W limit")
     if watts > 0:
         ok("the switch reports a real power draw", f"{watts:.1f} W")

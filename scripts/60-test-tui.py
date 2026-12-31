@@ -1463,6 +1463,58 @@ def test_port_description_and_tls():
             delattr(t.curses, "ACS_HLINE")
 
 
+def test_poe_class_and_negotiation():
+    print("PoE class and negotiated power")
+    check([t.poe_class(x) for x in ("1", "5", "0", "", "x")]
+          == ["0", "4", "?", "?", "?"],
+          "powerClassification is shown as the real class, one lower")
+    row = {"negotiationProtocolOwner": "2", "negotiationAllocatedPower": "25500"}
+    check(t.poe_negotiated(row) == "25.5 W LLDP", "LLDP power is named")
+    check(t.poe_negotiated({"negotiationProtocolOwner": "0"}) == ""
+          and t.poe_negotiated({"negotiationProtocolOwner": ""}) == "",
+          "no negotiation, or no such field, shows nothing")
+    check("9" in t.poe_negotiated({"negotiationProtocolOwner": "9"}),
+          "an unknown protocol code is shown, not hidden")
+
+    lines = []
+
+    class _Scr:
+        def addnstr(self, y, x, s, n, attr=0):
+            lines.append(s[:n])
+
+        def hline(self, *a):
+            pass
+
+    ui = headless_ui(FakeSwitch())
+    ui.s, ui.view, ui.sel, ui.top = _Scr(), "poe", 0, 0
+    base = {"interfaceName": "gi0", "adminEnable": "1", "detectionStatus": "3",
+            "powerClassification": "5", "outputPower": "18000",
+            "powerLimit": "30000"}
+    ui.data["poe"] = [dict(base, negotiationProtocolOwner="1",
+                           negotiationAllocatedPower="30000"),
+                      dict(base, negotiationProtocolOwner="0",
+                           negotiationAllocatedPower="0")]
+    orig = t.curses.color_pair, getattr(t.curses, "ACS_HLINE", None)
+    t.curses.color_pair, t.curses.ACS_HLINE = (lambda n: 0), ord("-")
+    try:
+        ui.d_poe(0, 20, 80)
+        check(lines[0].endswith("negotiated")
+              and lines[1].endswith("30.0 W CDP") and lines[2].endswith("-"),
+              "the PoE table shows the negotiated power at 80 columns")
+        del lines[:]
+        # draw() gives this view a 6-line pane, so 5 lines of text at most.
+        ui.draw_detail(24 - 9, 24, 80)
+        check(any("class 4" in ln for ln in lines)
+              and lines[-1].endswith("in TAB -> lldp, SPACE."),
+              "the PoE detail pane fits, CDP hint included")
+    finally:
+        t.curses.color_pair = orig[0]
+        if orig[1] is None:
+            del t.curses.ACS_HLINE
+        else:
+            t.curses.ACS_HLINE = orig[1]
+
+
 def test_version_order():
     print("version ordering")
     order = ["v0.1.9", "v0.1.10-rc1", "v0.1.10-rc2", "v0.1.10-rc10",
@@ -1592,7 +1644,8 @@ def main():
                test_config_extended_roundtrip,
                test_everything_writable_is_replayed, test_vnet_view,
                test_menu, test_port_description_and_tls,
-               test_api_client_tls, test_version_order, test_spec_keys,
+               test_api_client_tls, test_version_order,
+               test_poe_class_and_negotiation, test_spec_keys,
                test_curses_render):
         fn()
     print(f"\n{CHECKS[0]} checks, {len(FAILURES)} failed")

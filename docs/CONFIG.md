@@ -290,15 +290,15 @@ delete both, replay — VLAN and membership both come back identical.
 | `1` | on |
 | `2` | off |
 
-Only the `gi` front ports are PoE-capable. 802.3bt has been confirmed working
-on real hardware.
+Only the `gi` front ports are PoE-capable. 802.3at (class 4) has been
+confirmed working on real hardware; no 802.3bt device has been tested.
 
-> **Cisco APs stuck on low power (user report, 3802; not reproduced here):**
-> CDP is on by default on every port. The report is that the AP prefers this
-> firmware's incomplete CDP over LLDP and never negotiates full power. If you
-> see that, try CDP off on the AP's port (`TAB` → `lldp` → `SPACE`) and save,
-> so `47-cdp-ports.xml` replays it. Leave LLDP on: Cisco says an AP that needs
-> more than 802.3af must have CDP or LLDP to negotiate it.
+> **Cisco APs stuck on low power:** a Cisco 3802 does not reach full power
+> while CDP is on, which is the default on every port. Turn CDP off on its port
+> (`TAB` → `lldp` → `SPACE`), leave LLDP on `tx+rx`, then unplug the AP and plug
+> it back in. Save, so `47-cdp-ports.xml` replays it. Confirmed by a user on
+> their APs; the cause is not known. Do not turn LLDP off as well: Cisco says an
+> AP needs CDP or LLDP to get more than 802.3af.
 
 ---
 
@@ -342,7 +342,7 @@ written replay file:
 | Class maps and policy maps (the policers *are* in the UI) | `ClassMapList`, `PolicyMapList` |
 | DSCP mutation, remarking, DSCP→queue map | `DSCPMutationTable`, `DSCPRemark`, `DSCPMapping` |
 | Per-port egress shaping | `QoSBandwidthList` (indexed by interface, not queue, despite the name) |
-| ~~Per-port PoE power limit~~ **(now in the UI: PoE view, `ENTER`)** | `PoEPSEInterfaceList`. Priority and 4-pair are *not* on this firmware — measured 2026-08-12, the table returns only `adminEnable`, `detectionStatus`, `interfaceName`, `outputPower`, `powerClassification`, `powerLimit`. Cisco's templates write more fields than this build reports. |
+| ~~Per-port PoE power limit~~ **(now in the UI: PoE view, `ENTER`)** | `PoEPSEInterfaceList`. Priority and 4-pair (`powerPriority`, `fourPairForced`) are reported by the switch; writing them is untested. |
 | IGMP **forbidden** router ports | `IGMPMLDSnoopRouterPortList` — static router ports *are* in the UI (`TAB` → igmp, `t`) |
 
 **Not implemented, and not simply unwritten.** These are blocked on
@@ -351,7 +351,7 @@ information that is not in the extracted source:
 | Area | What is missing |
 |---|---|
 | IPv4 ACL rules | `switch-confd` only ever built MAC ACLs — the `<IPv4Parameters>` element names appear nowhere in it. MAC ACLs are complete. A guessed IPv4 rule would be accepted by the switch and never match, which is the worst possible failure. |
-| LLDP neighbour discovery | There is no neighbour table. confd touches only `LLDPGlobalSetting` and `LLDPInterfaceList`. Nothing on this firmware answers "what is plugged into GE1/3". |
+| LLDP / CDP neighbours | `CDPNeighborList`, `LLDPMEDNeighborList` and `LLDPNeighborDot3List` exist, but have only been read empty, so their fields are unknown. |
 | Remote SPAN | Needs a reflector port and a remote VLAN (`sourceType` 4, `isReflector` 2). Local SPAN works. |
 | Port security | `InterfaceSecurityTable` templates exist but the mode/violation enums were not pinned down. |
 
@@ -375,6 +375,8 @@ Values the TUI translates for you, for when you are reading raw XML.
 | `LACPEnabled` | 1 on/static · 2 auto/LACP |
 | `membershipType` | 1 active · 2 inactive · 3 not candidate |
 | `adminEnable` (PoE) | 1 on · 2 off |
+| `powerClassification` (PoE) | PoE class **plus one**: 1 is class 0, 5 is class 4 |
+| `negotiationProtocolOwner` (PoE) | 0 none · 1 CDP · 2 LLDP · 3 CDP expired · 4 LLDP expired (only 0 seen on hardware) |
 | `detectionStatus` (PoE) | 1 disabled · 2 searching · 3 delivering · 4 fault · 5 test · 6 other |
 | `addressType` (MAC) | 1 static · 2/3 dynamic · 4 self |
 

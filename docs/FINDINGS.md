@@ -1391,8 +1391,9 @@ t+10s   gi0  link=UP         class=5  3.2W
 t+20s   gi0  link=UP         class=5  3.9W
 ```
 
-The PSE detected the device, classified it **class 5** (802.3bt Type 2, up to 45 W) and delivered
-power; the other seven ports correctly stayed in `searching`. Link came up once the AP booted
+The PSE detected the device and delivered power. (Corrected 2026-12-31: `class=5` above is the raw
+`powerClassification`, which is the PoE class plus one. This AP is **class 4, 802.3at**, not 802.3bt.)
+In the meantime the other seven ports correctly stayed in `searching`. Link came up once the AP booted
 *on switch-supplied power*.
 
 **This disproves the ServeTheHome claim that PoE requires Cisco's proprietary software on
@@ -1413,12 +1414,20 @@ themselves being `adminState=2` (shut). A bare bootstrap therefore yields a swit
 neither forwards nor powers anything until both are enabled — which is what Cisco's
 `switch_init.xml` did and we do not. Both belong in the replay set (`encs-switch-tui --save`).
 
-**CDP vs. LLDP power negotiation (user report, Cisco 3802 APs, 2026-12-30 — NOT reproduced
-here):** CDP (`CDPInterfaceList`) defaults to enabled (`enbl=1`) on every port. The report is that
-the switch's CDP implementation is incomplete and takes precedence over LLDP, so the AP never
-negotiates full power. Suggested workaround: CDP off on the AP's port (`47-cdp-ports.xml`), LLDP
-left on. Cisco lists the 3800 at 30 W (802.3at) and says CDP *or* LLDP must stay enabled to
-negotiate above 802.3af. Whether this firmware's LLDP actually grants the power is unmeasured.
+**`powerClassification` is class + 1.** It is `pethPsePortPowerClassifications` from RFC 3621
+(`class0(1)` … `class4(5)`; the firmware maps the element to that MIB name). Seen 2026-12-31: empty
+ports read 1, and a device reading 1 was allotted 13.0 W over LLDP, the class 0 figure. Class numbers
+in tables older than this date are raw values.
+
+**CDP vs. LLDP power negotiation (Cisco 3802 APs).** CDP (`CDPInterfaceList`) is on by default on
+every port, and with it on the AP does not reach full power.
+
+- 2026-12-30, user with 3802s: CDP off on the port, LLDP `tx+rx`, AP unplugged and reconnected →
+  full power. This is the workaround; it persists in `47-cdp-ports.xml`.
+- 2026-12-31, 5412 here, ESP32 on `gi0`: the switch's CDP advertisement
+  (`CDPAdvertisementInterfaceList`) offers `powerAvail` 30000 mW once PoE is on. So CDP does offer
+  full power, and the first theory, that it never does, is wrong. The ESP32 speaks neither protocol
+  (`negotiationProtocolOwner` 0), so the exchange itself was not observed. Needs a Cisco device.
 
 ## 8l. Management tooling
 
@@ -1631,9 +1640,11 @@ ignores is the worst failure mode available:
 | `MulticastGlobalSetting` | `IGMPSnoopingEnbl` | **`IGMPSnoopEnbl`** |
 | `MulticastGlobalSetting` | `IGMPQuerierEnbl` | **`querierEnbl`** |
 
-`PoEPSEInterfaceList` returns only `adminEnable`, `detectionStatus`, `interfaceName`,
-`outputPower`, `powerClassification`, `powerLimit`. **Per-port PoE priority and 4-pair are not on
-this firmware**, despite Cisco having templates for them.
+**Corrected 2026-12-31:** this section used to say `PoEPSEInterfaceList` returns only six fields and
+that PoE priority and 4-pair do not exist. The tool was filtering the reply to those six. The switch
+also returns `powerPriority`, `fourPairForced`, `supportedPoeType`, `negotiationAllocatedPower`,
+`negotiationProtocolOwner`, `outputVoltage`, `outputCurrent`, fault counters and more. Writing them is
+untested.
 
 ### The duplex enums — RESOLVED
 
