@@ -550,8 +550,7 @@ over the backplane NIC and set the front-port VLANs in the TUI, that works
 exactly as well; the tool exists to keep the two halves consistent and to save
 the switch side for replay.
 
-That creates `swbr0` with the backplane NIC as its only port — Proxmox's
-`lan-br` — and **moves `sw2363` onto the bridge**, which is required: once the
+That creates `swbr0` on the backplane NIC — Proxmox's `lan-br` — and **moves `sw2363` onto the bridge**, which is required: once the
 NIC is a bridge port, a VLAN subinterface of the NIC receives nothing.
 
 The stanzas go in `/etc/network/interfaces`, between markers, because **Proxmox
@@ -630,6 +629,84 @@ a VM on the wrong bridge simply gets the wrong network.
 The bootstrap VM stays on `vmbr0`. It carries no traffic, and putting the
 machine that boots the switch behind the switch is exactly the dependency loop
 to avoid.
+
+### An uplink for the front ports
+
+On its own, `swbr0` connects the front ports to your VMs and to each other. A
+camera or access point plugged into `GE1/0` gets power and a link, but no
+address and no internet. The uplink is the way out:
+
+```sh
+encs-switch-vnet uplink               # what GE0/0 and GE0/1 are doing
+encs-switch-vnet uplink GE0/0         # shows the change, writes nothing
+encs-switch-vnet uplink GE0/0 --yes --reload
+encs-switch-vnet uplink none --yes --reload    # and back
+```
+
+or `u` in the TUI's **vnet** view, then `ifreload -a` from a shell. Cable `GE0/0`
+or `GE0/1` to your network and devices on the front ports get their addresses
+from your existing router:
+
+```
+device -> GE1/0 -> switch -> 10G backplane -> swbr0 -> GE0/0 -> your network
+```
+
+- **VMs attach exactly as before.** `bridge=swbr0` with no tag is now also on
+  your network; `bridge=swbr0,tag=100` is still only the jacks in VLAN 100.
+- **Only VLAN 1 goes out.** The switch's management VLAN, which has a default
+  password, stays inside the box.
+- **Proxmox's own management is not involved.** `vmbr0` keeps its port, and the
+  tool refuses to take a port that something else is using.
+- **Never cable a `GE1/x` port to the same network as the uplink.** That is a
+  loop, and spanning tree is off by default. This is also why only one uplink
+  can be set at a time.
+- `init` keeps the uplink when it is run again. `teardown` removes it.
+
+NFVIS used `GE0-0` for this too, but on a separate bridge (`wan-br`), so
+nothing got from the front ports to the outside without a router VM in between.
+Joining the two directly is simpler, and right when your network already has a
+router.
+
+### Your own router
+
+You only need this to put something *between* the front ports and your network:
+an isolated network for cameras or guests, a VPN, traffic rules. Cisco sold
+router and firewall VMs for that job; any router that runs in a VM will do. It
+needs two network cards:
+
+| Router side | Attach to | Reaches |
+|---|---|---|
+| WAN | `bridge=swbr0`, no tag | your network, through the uplink |
+| LAN | `bridge=swbr0,tag=100` | the jacks you put in VLAN 100 |
+
+```sh
+encs-switch-vnet add 100 --ports gi6,gi7 --name private --fix-backplane
+qm set 910 --net0 virtio,bridge=swbr0 --net1 virtio,bridge=swbr0,tag=100
+encs-switch-vnet startup --fix        # start it after the switch
+```
+
+Turn on DHCP on the router's LAN side, using a different address range from
+your own network. `GE1/6` and `GE1/7` are now behind it, and the other jacks are
+unchanged.
+
+| | Good for | Memory |
+|---|---|---|
+| **OpenWrt** | small and scriptable: firewall, NAT, WireGuard, web interface | a few hundred MB is plenty |
+| **OPNsense** | a full firewall with attack detection, all from a web interface | 3 GB minimum, 4 GB for everything |
+| **VyOS** | Command line, heavy routing; the stable release needs a subscription | 1–2 GB |
+
+OpenWrt can come up already configured: scripts in `/etc/uci-defaults` run once
+at first boot. For comparison, Cisco's ISRv asks for 4 to 16 GB.
+
+PoE, VLANs and port settings stay in `encs-switch-tui` whichever you choose. It
+was the same under NFVIS: the router VM never controlled the switch. None of
+these routers has been tested on this hardware by this project.
+
+**Using it as your only router** — modem straight into the box — needs a
+different layout, because anything on `swbr0` without a tag would be exposed to
+the internet. Set `uplink none`, make a separate Proxmox bridge on that `GE0/x`
+port, and attach only the router's WAN card to it. Your internet then goes down
+whenever this machine does.
 
 ### Boot ordering
 
@@ -846,6 +923,7 @@ hardware rather than code. Grouped by what you would need:
 |---|---|
 | **A second switch** | LAG/LACP negotiation (including the `auto` vs `on` black-hole trap), STP loop breaking, root guard, BPDU guard |
 | **A traffic generator** | Storm-control rate limiting, QoS marking and queueing, policers |
+| **A second cable** | A `GE0/x` port with its RJ45 and its SFP cabled at once: which one wins |
 | **Endpoints with IP addresses** | ACL filtering, IGMP snooping, private VLAN isolation, L3 routing and static ARP |
 | **Nothing — just never run** | MAC flush, counter clear, MSTP, DSCP maps, per-port shaping |
 
@@ -941,16 +1019,24 @@ table:
 | `GE0/0` (top row) | I350 `02:00.0` = `enp2s0f0`, fronted by **both** an RJ45 and an SFP jack |
 | `GE0/1` (bottom row) | I350 `02:00.1` = `enp2s0f1`, likewise RJ45 + SFP |
 
-`GE0/0` and `GE0/1` are dual-media: two jacks, one logical port. Under a stock
-in-tree `igb` both report `Port: FIBRE` and **the RJ45 side will not link at
-all** — and pulling the SFP does not wake it up. The NVM presents these as
-fiber-variant devices (`8086:1522`, `Supported link modes: 1000baseKX/Full`)
-and in-tree `igb` has no media-select parameter, so the copper connector is
-never exposed. Cisco's `igb` fork and its `def_media` knob are what select it.
+`GE0/0` and `GE0/1` are dual-media: two jacks, one logical port, and **both
+RJ45 sides work on stock Proxmox 9** — 1 Gbit/s, no Cisco driver needed. The
+port has to be brought up first (`ip link set nic0 up`, or an `auto` line);
+until then it reports `Port: FIBRE` and no link, cable or not. With a copper
+cable in, `igb` then logs `MAS: changing media to copper` and links. Measured on
+a 5412 with kernel 7.0.14-15-pve.
 
-**So on stock Proxmox your only working uplinks are `MGMT CPU`, or a `GE0/x`
-SFP.** Both cage-to-function mappings above were confirmed by moving one
-transceiver between them and watching which port could read its EEPROM.
+An earlier version of this page said the RJ45 side never links. That was
+measured on Proxmox 8.4 (kernel 6.8.12-41-pve) and has not been repeated there,
+so if yours stays dark on an older kernel, use an SFP.
+
+The **SFP side works too**, tested with a 1G module in each port as the uplink.
+Moving from the RJ45 to the SFP needs no setting: the port changes over by
+itself (`MAS: changing media to fiber/serdes`). Use a 1G module, not 10G, and
+cable one jack of the pair: which one wins with both connected is untested.
+
+To give the front ports a way out through one of these, see
+[An uplink for the front ports](#an-uplink-for-the-front-ports).
 
 **Keep a serial cable for this box.** The `CONSOLE` RJ45 at **115200 8N1**
 gives you the GRUB menu *and* a Proxmox login, courtesy of the settings the

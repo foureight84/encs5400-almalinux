@@ -36,6 +36,10 @@ the cold-boot replay puts it back.
     encs-switch-vnet add 100             pick jacks from a list, VLAN 100
     encs-switch-vnet add 100 --ports gi0 the same, without the prompt
     encs-switch-vnet remove 100          put those ports back in VLAN 1
+    encs-switch-vnet uplink              what GE0/0 and GE0/1 are doing
+    encs-switch-vnet uplink GE0/0        connect the front ports to whatever
+                                         is cabled to GE0/0 (= wan side)
+    encs-switch-vnet uplink none         disconnect them again
     encs-switch-vnet startup             boot ordering, so guests wait for
                                          the ASIC instead of racing it
     encs-switch-vnet teardown            undo init - VMs go back to vmbr0
@@ -198,6 +202,59 @@ def backplane_nic(strict=True):
     return ports[1]
 
 
+# The two dual-media WAN ports. Both jacks of a row - RJ45 and SFP - are one
+# I350 function, so choosing "GE0/0" covers whichever of them has a cable.
+UPLINK_LABELS = ("GE0/0", "GE0/1")
+I350_IDS = ("0x1521", "0x1522")
+
+
+def uplink_ports(base="/sys/class/net"):
+    """[(panel label, ifname)] for GE0/0 and GE0/1, or [] if unsure.
+
+    Function .0 is GE0/0 and .1 is GE0/1, on an I350. Names are not used for
+    the same reason as in i40e_ports(). A NIM card can carry an I350 too, and
+    then nothing here says which card is the panel's - so with more than one,
+    or one that is not two ports, this returns nothing and the operator names
+    the interface instead of getting a guess.
+    """
+    cards = {}
+    for path in sorted(glob.glob(os.path.join(base, "*"))):
+        dev = os.path.join(path, "device")
+        if (read(os.path.join(dev, "vendor")).strip() != "0x8086"
+                or read(os.path.join(dev, "device")).strip() not in I350_IDS):
+            continue
+        pci = os.path.basename(os.path.realpath(dev))
+        slot, _, fn = pci.rpartition(".")
+        cards.setdefault(slot, {})[fn] = os.path.basename(path)
+    if len(cards) != 1:
+        return []
+    fns = next(iter(cards.values()))
+    if sorted(fns) != ["0", "1"]:
+        return []
+    return [(UPLINK_LABELS[0], fns["0"]), (UPLINK_LABELS[1], fns["1"])]
+
+
+def uplink_label(name):
+    """GE0/0 or GE0/1 for that interface, else its own name."""
+    return {n: lbl for lbl, n in uplink_ports()}.get(name, name)
+
+
+def uplink_name(name):
+    """'GE0/0 (nic0)', or just the interface name when it has no label."""
+    lbl = uplink_label(name)
+    return name if lbl == name else f"{lbl} ({name})"
+
+
+def has_link(name):
+    """True, False, or None when the interface is down and cannot tell."""
+    return {"1": True, "0": False}.get(
+        read(f"/sys/class/net/{name}/carrier").strip())
+
+
+def link_word(name):
+    return {True: "link up", False: "no link"}.get(has_link(name), "idle")
+
+
 def mgmt_bridge():
     """The bridge the host's default route leaves by, or None.
 
@@ -238,6 +295,12 @@ def comment_bridge(bridge=BRIDGE):
 def comment_vnet_bridge(vid):
     return (f"#ENCS front ports in switch VLAN {vid}. Attach a VM here "
             f"instead of tagging {BRIDGE} by hand.")
+
+
+def comment_uplink(label, bridge=BRIDGE):
+    return (f"#{label}: uplink of {bridge}. Joins the GE1/x front ports to "
+            f"whatever network this is cabled to. Never cable a GE1/x port "
+            f"to that same network - that is a loop.")
 
 
 def mgmt_comment(bridge=BRIDGE):
@@ -301,10 +364,12 @@ def host_status():
             "bridge": BRIDGE,
             "bridge_up": iface_exists(BRIDGE),
             "members": bridge_members(BRIDGE),
-            "managed": BEGIN in read(IFACES),
+            "managed": has_bridge(read(IFACES)),
             "mgmt_if": MGMT_IF,
             "mgmt_up": iface_exists(MGMT_IF),
             "vnets": parse_vnets(read(IFACES)),
+            "uplinks": [(uplink_label(n), n, link_word(n))
+                        for n in parse_uplinks(read(IFACES), bp)],
             "users": vm_users()}
 
 
@@ -321,7 +386,7 @@ def bridge_members(name):
 
 # =============================================== /etc/network/interfaces.d
 def render_managed(backplane, vnets, bridge=BRIDGE, mgmt_if=MGMT_IF,
-                   mgmt_addr=MGMT_ADDR, mtu=MTU):
+                   mgmt_addr=MGMT_ADDR, mtu=MTU, uplinks=()):
     """Our block of /etc/network/interfaces, from scratch, every time.
 
     vnets is [(name, vid)] - optional per-VLAN bridges for people who would
@@ -329,12 +394,17 @@ def render_managed(backplane, vnets, bridge=BRIDGE, mgmt_if=MGMT_IF,
     a VLAN tag. They are ordinary bridges over swbr0.<vid>, which is the same
     shape Proxmox's own SDN VLAN zones produce.
 
+    uplinks is [(ifname, panel label)] - host NICs joined to the bridge so
+    the front ports reach the outside world. The bridge has no uplink unless
+    the operator asked for one.
+
     Pure function: everything it needs is an argument, so the tests can check
     the file without a backplane NIC to look at.
     """
     L = [BEGIN,
-         "# The Proxmox equivalent of NFVIS's lan-br: one bridge whose only",
-         "# physical port is the X710 backplane function that lands on te2.",
+         "# The Proxmox equivalent of NFVIS's lan-br: one bridge on the X710",
+         "# backplane function that lands on te2, plus an uplink if one was",
+         "# chosen with 'encs-switch-vnet uplink'.",
          f"# A VM on {bridge} with no tag is in switch VLAN 1 (every front",
          "# port, out of the box); a VM tagged N reaches whichever front",
          "# ports are in VLAN N on the ASIC.",
@@ -344,11 +414,21 @@ def render_managed(backplane, vnets, bridge=BRIDGE, mgmt_if=MGMT_IF,
          f"iface {backplane} inet manual",
          COMMENT_BACKPLANE,
          f"    mtu {mtu}",
-         "",
+         ""]
+    for name, label in uplinks:
+        # VLAN 1 and nothing else. Without this line the port would inherit
+        # the bridge's 2-4094 list, and the switch's management VLAN - with
+        # its default password - would be on the network it is cabled to.
+        L += [f"auto {name}",
+              f"iface {name} inet manual",
+              comment_uplink(label, bridge),
+              "    bridge-access 1",
+              ""]
+    L += [
          f"auto {bridge}",
          f"iface {bridge} inet manual",
          comment_bridge(bridge),
-         f"    bridge-ports {backplane}",
+         "    bridge-ports " + " ".join([backplane] + [n for n, _ in uplinks]),
          # The ASIC runs its own spanning tree (off by default) and both X710
          # functions land on it. A host bridge that also ran STP would be a
          # second, unrelated tree on the same L2 - so leave it to the switch.
@@ -468,6 +548,109 @@ def parse_vnets(text, bridge=BRIDGE):
     return out
 
 
+def has_bridge(text, bridge=BRIDGE):
+    """Is our bridge in the file - markers or not, applied or not?"""
+    return bool(re.search(rf"^\s*iface\s+{re.escape(bridge)}\s", text, re.M))
+
+
+def parse_uplinks(text, backplane, bridge=BRIDGE):
+    """Interface names in the bridge's bridge-ports besides the backplane.
+
+    Empty when the backplane is unknown: it would be listed as an uplink.
+    """
+    if not backplane:
+        return []
+    cur = None
+    for line in text.splitlines():
+        m = re.match(r"\s*iface\s+(\S+)", line)
+        if m:
+            cur = m.group(1)
+            continue
+        m = re.match(r"\s*bridge[-_]ports\s+(.*)$", line)
+        if m and cur == bridge:
+            return [n for n in m.group(1).split()
+                    if n not in (backplane, "none")]
+    return []
+
+
+def current_uplinks(text, backplane):
+    """parse_uplinks, minus names this host no longer has.
+
+    A Proxmox upgrade can rename every NIC. The backplane is found by PCI
+    address, so its OLD name left in the file would otherwise be read back
+    as an uplink and written out again.
+    """
+    keep = []
+    for n in parse_uplinks(text, backplane):
+        if iface_exists(n):
+            keep.append(n)
+        else:
+            warn(f"{n} is listed on {BRIDGE} but does not exist on this "
+                 f"host - dropping it")
+    return keep
+
+
+def nic_conflict(text, name, bridge=BRIDGE):
+    """Why `name` must not become an uplink, or None. Reads only the file.
+
+    A NIC can be in one bridge, and a bridged NIC's own address stops
+    working. Taking one that is already doing something is how a host drops
+    off the network, so every existing use is a refusal, not a warning.
+    """
+    cur = None
+    for line in text.splitlines():
+        m = re.match(r"\s*iface\s+(\S+)\s+\S+\s+(\S+)", line)
+        if m:
+            cur, method = m.groups()
+            if cur == name and method != "manual":
+                return f"it has its own address settings ({method})"
+            if cur.startswith(name + "."):
+                return f"{cur} is a VLAN on top of it"
+            continue
+        m = re.match(r"\s*(\S+)\s+(.*)$", line)
+        if not m or cur in (None, bridge) or line.lstrip().startswith("#"):
+            continue
+        key, words = m.group(1).replace("_", "-"), m.group(2).split()
+        if key in ("bridge-ports", "bond-slaves", "ovs-ports", "ovs-bonds",
+                   "vlan-raw-device") and name in words:
+            return f"{cur} already uses it"
+    return None
+
+
+# Stands in for our block while the text around it is edited, so the block
+# stays where it is in the file. Spelled like a stanza header on purpose:
+# that is what ends the stanza above it for the functions below.
+_HOLE = "source @@encs-switch-vnet@@"
+
+
+def compose(text, backplane, vnets, uplinks):
+    """The whole file with our block rebuilt. (new_text, moved, replaced).
+
+    Puts back every stanza an earlier run commented out before commenting
+    out the ones needed now. Changing GE0/0 for GE0/1 therefore returns
+    GE0/0's own stanza as it was, with nothing left over from being a port.
+    """
+    replaced = BEGIN in text and END in text
+    if replaced:
+        text = text.split(BEGIN)[0] + _HOLE + text.split(END, 1)[1]
+    else:
+        # No markers: either this is the first run, or the Proxmox GUI
+        # rewrote the file and our stanzas are now loose in it. Old uplinks
+        # go back to being plain NICs; the rest is commented out below.
+        old = set(parse_uplinks(text, backplane))
+        text, gone = strip_ifaces(text, old)
+        for n in gone:
+            text = text.rstrip("\n") + f"\n\niface {n} inet manual\n"
+    text, _ = uncomment_legacy(text)
+    text, moved = comment_out_legacy(
+        text, {backplane, MGMT_IF, BRIDGE} | set(uplinks))
+    block = render_managed(backplane, vnets,
+                           uplinks=[(n, uplink_label(n)) for n in uplinks])
+    if replaced:
+        return text.replace(_HOLE, block), moved, True
+    return upsert_block(text, block)[0], moved, False
+
+
 def comment_out_legacy(text, names):
     """Comment out install.sh's stanzas for the interfaces we now own.
 
@@ -480,7 +663,7 @@ def comment_out_legacy(text, names):
     """
     lines = text.splitlines()
     out, touched = [], []
-    i, n = 0, len(lines)
+    i, n, ours = 0, len(lines), False
     starters = ("auto ", "allow-", "iface ", "source ", "source-directory ")
     while i < n:
         line = lines[i]
@@ -488,11 +671,18 @@ def comment_out_legacy(text, names):
         if not m or m.group(2) not in names:
             out.append(line)
             i += 1
+            ours = False
             continue
         name = m.group(2)
         if name not in touched:
             touched.append(name)
+        # One marker per run of commented lines, because that is what
+        # uncomment_legacy looks for. Not one per name: the backplane NIC
+        # usually has two stanzas - Proxmox's own and install.sh's - and the
+        # second would never be given back.
+        if not (ours and out[-1].startswith("#")):
             out.append(f"# {MARKER} moved this onto {BRIDGE}")
+        ours = True
         out.append("# " + line)
         i += 1
         # Everything up to the next stanza header belongs to this stanza.
@@ -514,6 +704,45 @@ def staged_gui_changes():
     definitions of the same interface and no working management VLAN.
     """
     return os.path.exists(IFACES_NEW)
+
+
+def refuse_if_staged(args):
+    if staged_gui_changes() and not getattr(args, "force", False):
+        sys.exit(
+            f"ERROR: {IFACES_NEW} exists - the Proxmox GUI has network "
+            f"changes staged.\n"
+            f"       Pressing 'Apply Configuration' there would copy that "
+            f"file over\n"
+            f"       {IFACES} and undo half of what this writes, which is "
+            f"worse than\n"
+            f"       undoing all of it. Apply or discard them first (Node -> "
+            f"System ->\n"
+            f"       Network -> Apply Configuration / Revert), then re-run. "
+            f"--force overrides.")
+
+
+def show_diff(d):
+    print()
+    for line in d.splitlines():
+        col = GREEN if line.startswith("+") else (
+            RED if line.startswith("-") else DIM)
+        print(f"  {col}{line}{OFF}")
+
+
+def reload_network():
+    """ifreload -a, then say whether the switch still answers. 0 or 1."""
+    say("ifreload -a")
+    rc, out = run(["ifreload", "-a"])
+    print(out or "  (no output)")
+    if rc != 0:
+        warn("ifreload failed - fix the config before rebooting, or the "
+             "switch management VLAN will not come back")
+        return 1
+    rc, out = run(["ping", "-c2", "-W2", t.SW_IP])
+    print(f"  switch {t.SW_IP}: "
+          + (GREEN + "reachable" + OFF if rc == 0
+             else RED + "NOT reachable" + OFF))
+    return 0
 
 
 def uncomment_legacy(text):
@@ -1081,6 +1310,10 @@ def cmd_status(args):
     else:
         print(f"  {BRIDGE:<14}: {YELLOW}does not exist{OFF} - run "
               f"'encs-switch-vnet init'")
+    for n in parse_uplinks(read(IFACES), bp):
+        print(f"  {'uplink':<14}: {uplink_name(n)}, {link_word(n)}"
+              + ("" if n in bridge_members(BRIDGE) else
+                 f"  {YELLOW}not applied yet - run ifreload -a{OFF}"))
     rc, out = run(["ip", "-br", "addr", "show", MGMT_IF])
     print(f"  {MGMT_IF:<14}: {out.strip() if rc == 0 else RED + 'missing' + OFF}")
 
@@ -1160,8 +1393,8 @@ def cmd_init(args):
     # install.sh's own stanzas for these are superseded by the block below.
     # Commented rather than deleted so the addresses that were working stay
     # readable, and so teardown can put them back verbatim.
-    new_main, touched = comment_out_legacy(old_main, {bp, MGMT_IF, BRIDGE})
-    new_main, replaced = upsert_block(new_main, render_managed(bp, vnets))
+    new_main, touched, replaced = compose(old_main, bp, vnets,
+                                          current_uplinks(old_main, bp))
 
     # Label the management bridge, but only as part of creating this one:
     # the note tells people to use BRIDGE instead, which is only true once
@@ -1174,12 +1407,8 @@ def cmd_init(args):
     if not d:
         print(f"  nothing to do - {IFACES} already has {BRIDGE}")
         return 0
-    print()
-    for line in d.splitlines():
-        col = GREEN if line.startswith("+") else (
-            RED if line.startswith("-") else DIM)
-        print(f"  {col}{line}{OFF}")
-    if touched:
+    show_diff(d)
+    if touched and not replaced:
         print(f"\n  {', '.join(touched)} moved from {IFACES} onto {BRIDGE}")
     if labelled:
         print(f"  {mgmt_br} gets a comment saying guests belong on {BRIDGE}"
@@ -1196,18 +1425,7 @@ def cmd_init(args):
               f"CPU jack and does not go near the ASIC).")
         return 0
 
-    if staged_gui_changes() and not getattr(args, "force", False):
-        sys.exit(
-            f"ERROR: {IFACES_NEW} exists - the Proxmox GUI has network "
-            f"changes staged.\n"
-            f"       Pressing 'Apply Configuration' there would copy that "
-            f"file over\n"
-            f"       {IFACES} and undo half of what this writes, which is "
-            f"worse than\n"
-            f"       undoing all of it. Apply or discard them first (Node -> "
-            f"System ->\n"
-            f"       Network -> Apply Configuration / Revert), then re-run. "
-            f"--force overrides.")
+    refuse_if_staged(args)
 
     dest = backup([IFACES])
     with open(IFACES, "w") as f:
@@ -1216,17 +1434,7 @@ def cmd_init(args):
           f"in {IFACES}")
     print(f"  backup in {dest}")
     if args.reload:
-        say("ifreload -a")
-        rc, out = run(["ifreload", "-a"])
-        print(out or "  (no output)")
-        if rc != 0:
-            warn("ifreload failed - fix the config before rebooting, or the "
-                 "switch management VLAN will not come back")
-            return 1
-        rc, out = run(["ping", "-c2", "-W2", t.SW_IP])
-        print(f"  switch {t.SW_IP}: "
-              + (GREEN + "reachable" + OFF if rc == 0
-                 else RED + "NOT reachable" + OFF))
+        return reload_network()
     else:
         print("\n  next:  ifreload -a")
         print(f"         {DIM}then, once a guest is attached: "
@@ -1243,6 +1451,113 @@ def cmd_init(args):
     return 0
 
 
+def pick_uplink(want, ports, backplane):
+    """The interface `want` means: (ifname or None for "none", error)."""
+    w = want.strip()
+    if w.lower() in ("none", "off"):
+        return None, None
+    by_label = {lbl.lower(): n for lbl, n in ports}
+    m = re.match(r"(?:ge)?0[/-]([01])$", w.lower())
+    if m:
+        lbl = f"ge0/{m.group(1)}"
+        if lbl not in by_label:
+            return None, (f"cannot tell which interface {lbl.upper()} is on "
+                          f"this host - name the interface instead, e.g. "
+                          f"'uplink nic0'")
+        return by_label[lbl], None
+    if w == backplane or w in i40e_ports():
+        return None, f"{w} goes to the switch itself, it cannot be the uplink"
+    if not os.path.exists(f"/sys/class/net/{w}/device"):
+        return None, (f"'{w}' is not a network card here - use GE0/0, GE0/1, "
+                      f"none, or an interface name")
+    return w, None
+
+
+def cmd_uplink(args):
+    """Show, set or remove the port that connects the switch to the outside.
+
+    The other half of what NFVIS did with GE0-0. NFVIS kept that port on a
+    separate wan-br and needed a router VM in between; this joins it to the
+    front ports' own network, so a device on GE1/x is simply on the network
+    GE0/x is cabled to. For a router in between, leave the jacks it serves
+    in another VLAN - see README, "Your own router".
+    """
+    require_host_paths("uplink", IFACES)
+    bp = backplane_nic()
+    old_main = read(IFACES)
+    ports = uplink_ports()
+    now = parse_uplinks(old_main, bp)
+
+    if not args.port:
+        say("Uplink")
+        for lbl, n in ports or [(n, n) for n in now]:
+            role = (f"uplink of {BRIDGE}" if n in now else
+                    nic_conflict(old_main, n) or "not used")
+            print(f"  {lbl:<6} {n:<14} {link_word(n):<9} {role}")
+        for n in now:
+            if ports and n not in [p for _, p in ports]:
+                print(f"  {n:<21} {link_word(n):<9} uplink of {BRIDGE}")
+        if not now:
+            print("  none set - the front ports reach this host's VMs and "
+                  "each other, nothing else")
+        print(f"\n  {DIM}change it: encs-switch-vnet uplink GE0/0 | GE0/1 | "
+              f"none{OFF}")
+        return 0
+
+    if not has_bridge(old_main):
+        sys.exit(f"ERROR: there is no {BRIDGE} yet - create it first: "
+                 f"encs-switch-vnet init")
+    nic, err = pick_uplink(args.port, ports, bp)
+    if err:
+        sys.exit(f"ERROR: {err}")
+    if nic and nic not in now:
+        why = nic_conflict(old_main, nic)
+        master = f"/sys/class/net/{nic}/master"
+        if not why and os.path.exists(master):
+            owner = os.path.basename(os.path.realpath(master))
+            if owner != BRIDGE:
+                why = f"{owner} already uses it"
+        if why:
+            sys.exit(f"ERROR: {uplink_name(nic)} cannot be the uplink: "
+                     f"{why}")
+
+    new_main, _, _ = compose(old_main, bp, parse_vnets(old_main),
+                             [nic] if nic else [])
+    d = diff(old_main, new_main, IFACES)
+    if not d:
+        print("  nothing to do - "
+              + (f"{uplink_label(nic)} is already the uplink" if nic
+                 else "there is no uplink"))
+        # Written earlier but never applied looks exactly like this, and
+        # "nothing to do" alone would be the wrong answer to it.
+        if args.yes and args.reload:
+            return reload_network()
+        return 0
+    say(f"{uplink_name(nic)} becomes the uplink of {BRIDGE}" if nic
+        else f"Removing the uplink from {BRIDGE}")
+    show_diff(d)
+    if nic:
+        print(f"\n  Every front port in VLAN 1, and every VM on {BRIDGE} "
+              f"without a tag, joins the\n  network cabled to "
+              f"{uplink_label(nic)}. Ports and VMs in other VLANs stay "
+              f"separate.")
+        warn("do not also cable a GE1/x port to that network - two paths "
+             f"make a loop")
+    if not args.yes:
+        print("\n  Nothing written. Re-run with --yes to apply, then:  "
+              "ifreload -a")
+        return 0
+    refuse_if_staged(args)
+    dest = backup([IFACES])
+    with open(IFACES, "w") as f:
+        f.write(new_main)
+    print(f"\n  written to {IFACES}, backup in {dest}")
+    if args.reload:
+        return reload_network()
+    print("\n  next:  ifreload -a")
+    return 0
+
+
 def cmd_teardown(args):
     """Give the backplane NIC back and put the management VLAN on it.
 
@@ -1255,7 +1570,9 @@ def cmd_teardown(args):
     require_host_paths("teardown", IFACES)
     old_main = read(IFACES)
     named = parse_vnets(old_main)
-    if BEGIN not in old_main and not named and not iface_exists(BRIDGE):
+    uplinks = parse_uplinks(old_main, backplane_nic(strict=False))
+    if (not has_bridge(old_main) and not named
+            and not iface_exists(BRIDGE)):
         print(f"  nothing to tear down - {IFACES} has no {BRIDGE}")
         return 0
     # Every bridge this file owns, not just swbr0: a VM on a named per-VLAN
@@ -1277,7 +1594,8 @@ def cmd_teardown(args):
         # since init ran. The stanzas themselves survive that, so take them
         # out by name instead.
         new_main, gone = strip_ifaces(
-            new_main, {BRIDGE, MGMT_IF} | {n for n, _ in named})
+            new_main, {BRIDGE, MGMT_IF} | {n for n, _ in named}
+            | set(uplinks))
         if gone:
             print(f"  markers gone (the GUI rewrote {IFACES}) - removed "
                   f"{', '.join(gone)} by name")
@@ -1287,21 +1605,24 @@ def cmd_teardown(args):
     new_main, unlabelled = remove_mgmt_comment(new_main, mgmt_comment(BRIDGE))
     if unlabelled:
         print(f"  removing the management-interface comment about {BRIDGE}")
-    if not restored:
+    if MGMT_IF not in restored:
         bp = backplane_nic()
         warn(f"no commented stanza to restore in {IFACES} - writing a fresh "
              f"one for {MGMT_IF} on {bp}")
-        new_main = old_main + plain_mgmt_stanzas(bp)
+        # From new_main, which no longer has the bridge in it. The NIC's own
+        # stanza goes first: the fresh one defines it again.
+        new_main, _ = strip_ifaces(new_main, {bp})
+        new_main = new_main.rstrip("\n") + "\n" + plain_mgmt_stanzas(bp)
     else:
         print(f"  restoring {', '.join(restored)}")
 
     d = diff(old_main, new_main, IFACES)
     if d:
-        print()
-        for line in d.splitlines():
-            col = GREEN if line.startswith("+") else (
-                RED if line.startswith("-") else DIM)
-            print(f"  {col}{line}{OFF}")
+        show_diff(d)
+    if uplinks:
+        print(f"  {', '.join(uplink_label(n) for n in uplinks)} is no longer "
+              f"an uplink - devices on the front ports lose the network "
+              f"behind it")
     if named:
         print(f"  the named bridges go too: "
               f"{', '.join(n for n, _ in named)}")
@@ -1311,18 +1632,7 @@ def cmd_teardown(args):
               f"      ifreload -a")
         return 0
 
-    if staged_gui_changes() and not getattr(args, "force", False):
-        sys.exit(
-            f"ERROR: {IFACES_NEW} exists - the Proxmox GUI has network "
-            f"changes staged.\n"
-            f"       Pressing 'Apply Configuration' there would copy that "
-            f"file over\n"
-            f"       {IFACES} and undo half of what this writes, which is "
-            f"worse than\n"
-            f"       undoing all of it. Apply or discard them first (Node -> "
-            f"System ->\n"
-            f"       Network -> Apply Configuration / Revert), then re-run. "
-            f"--force overrides.")
+    refuse_if_staged(args)
 
     dest = backup([IFACES])
     with open(IFACES, "w") as f:
@@ -1538,9 +1848,10 @@ def cmd_add(args):
             vnets = [(n, v) for n, v in vnets
                      if v != vid and n != args.named_bridge]
             vnets.append((args.named_bridge, vid))
-            block = render_managed(backplane_nic(),
-                                   sorted(vnets, key=lambda x: int(x[1])))
-            new_main, _ = upsert_block(main, block)
+            bp = backplane_nic()
+            new_main, _, _ = compose(main, bp,
+                                     sorted(vnets, key=lambda x: int(x[1])),
+                                     current_uplinks(main, bp))
             backup([IFACES])
             with open(IFACES, "w") as f:
                 f.write(new_main)
@@ -1646,6 +1957,19 @@ def main():
                    help="write even if the Proxmox GUI has staged network "
                         "changes (they would overwrite this)")
     s.set_defaults(fn=cmd_init)
+
+    s = sub.add_parser("uplink",
+                       help="connect the front ports to GE0/0 or GE0/1")
+    s.add_argument("port", nargs="?",
+                   help="GE0/0, GE0/1, none, or an interface name "
+                        "(default: show the current one)")
+    s.add_argument("--yes", action="store_true", help="write the config")
+    s.add_argument("--reload", action="store_true",
+                   help="run ifreload -a afterwards")
+    s.add_argument("--force", action="store_true",
+                   help="write even if the Proxmox GUI has staged network "
+                        "changes (they would overwrite this)")
+    s.set_defaults(fn=cmd_uplink)
 
     s = sub.add_parser("teardown",
                        help=f"remove {BRIDGE} and put {MGMT_IF} back")

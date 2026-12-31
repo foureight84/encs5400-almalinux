@@ -74,7 +74,7 @@ CFG_DIR = os.environ.get("SW_CFG_DIR", "/etc/encs-switch")
 
 # Single source of truth for the version. scripts/release.sh reads this line
 # to name the tag and the tarball, so keep the literal on one line.
-VERSION = "0.2.5-rc2"
+VERSION = "0.2.5-rc3"
 
 # Where --update looks. Override for a fork or a test repo.
 GITHUB_REPO = os.environ.get("ENCS_REPO", "foureight84/encs5400-almalinux")
@@ -2398,8 +2398,8 @@ whose only physical port is the 10G backplane link (int-LAN = te2), plus a
 VLAN on the ASIC deciding which jacks it reaches. The jacks themselves are
 never bridge ports and are not host NICs at all.
 
-swbr0 is that bridge, built the Proxmox way: VLAN-aware, with the X710
-backplane NIC as its only port. Then:
+swbr0 is that bridge, built the Proxmox way: VLAN-aware, on the X710
+backplane NIC. Then:
 
   bridge=swbr0            VLAN 1 - every front jack, the stock lan-net
   bridge=swbr0,tag=100    whichever jacks you put in VLAN 100
@@ -2408,7 +2408,19 @@ backplane NIC as its only port. Then:
           first and writes nothing until you confirm it.
   D       remove it again. VMs go back to vmbr0. The SWITCH is left alone -
           front ports keep their VLANs and keep replaying from disk.
+  u       choose the uplink: GE0/0, GE0/1 or none. See below.
   ENTER   add or remove a front jack for the selected VLAN.
+
+THE UPLINK is what gives the front jacks a way out. Without one they reach
+the VMs on swbr0 and each other, and nothing else. With GE0/0 or GE0/1 as
+uplink, every jack in VLAN 1 - and every VM on swbr0 with no tag - is on the
+network that port is cabled to, and gets its address there. Jacks and VMs in
+any other VLAN stay separate, and VMs attach exactly as before.
+
+  * RJ45 or SFP, whichever has the cable: the pair is one port.
+  * Only VLAN 1 goes out. The switch's management VLAN does not.
+  * NEVER cable a GE1/x jack to that same network as well. That is a loop,
+    and spanning tree is off by default.
 
 Two things this view will not do. It does not run 'ifreload -a' - nothing
 it writes is live until you do, from a shell, ideally with the serial
@@ -2433,6 +2445,7 @@ The same thing from a shell, with more detail on each step:
 
   encs-switch-vnet status
   encs-switch-vnet init
+  encs-switch-vnet uplink GE0/0
   encs-switch-vnet add 100 --ports gi0
   encs-switch-vnet teardown"""),
 
@@ -3625,6 +3638,43 @@ class UI:
                 vn.cmd_init(self._vnet_args(yes=False, reload=False))
                 if input("\n  write this config? type yes: ").strip() == "yes":
                     vn.cmd_init(self._vnet_args(yes=True, reload=False))
+                else:
+                    print("  nothing written")
+            except SystemExit as e:
+                if e.code and not isinstance(e.code, int):
+                    print(f"  {e.code}")
+        self.suspend(go)
+        self.set_msg("nothing is live until 'ifreload -a' runs from a shell")
+        self.refresh_data()
+
+    def act_vnet_uplink(self):
+        """Pick the port that connects the front jacks to the outside."""
+        vn = self._vnet()
+        if not vn:
+            return
+        if not self.extra().get("bridge_up"):
+            self.set_msg(f"{vn.BRIDGE} does not exist yet - n creates it",
+                         bad=True)
+            return
+        if not vn.uplink_ports():
+            self.set_msg("cannot tell which NICs are GE0/0 and GE0/1 - use "
+                         "'encs-switch-vnet uplink <interface>'", bad=True)
+            return
+        words = {n: vn.link_word(n) for _, n in vn.uplink_ports()}
+        opts = {lbl[-1]: (lbl, f"{lbl} {words[n]}")
+                for lbl, n in vn.uplink_ports()}
+        opts["n"] = ("none", "none")
+        want = self.ask_pick("uplink", opts)
+        if want is None:
+            return
+
+        def go():
+            try:
+                vn.cmd_uplink(self._vnet_args(port=want, yes=False,
+                                              reload=False))
+                if input("\n  write this config? type yes: ").strip() == "yes":
+                    vn.cmd_uplink(self._vnet_args(port=want, yes=True,
+                                                  reload=False))
                 else:
                     print("  nothing written")
             except SystemExit as e:
@@ -5047,6 +5097,17 @@ def vnet_summary(x):
     mgmt = f"{x.get('mgmt_if')}: " + ("up" if x.get("mgmt_up") else "MISSING")
     named = ", ".join(f"{n} (vlan {v})" for n, v in x.get("vnets") or [])
     out = [line, f"{mgmt}   {'named bridges: ' + named if named else ''}"]
+    ups = x.get("uplinks") or []
+    if ups:
+        # In the file but not in the bridge is "written, not applied" - the
+        # state this view itself leaves behind until ifreload runs.
+        out.append("uplink: " + ", ".join(
+            f"{lbl} ({n}), {link}"
+            + ("" if n in (x.get("members") or [])
+               else " - not applied, run ifreload -a")
+            for lbl, n, link in ups))
+    else:
+        out.append("uplink: none - VMs and front ports only (u sets one)")
     # A guest that starts before the ASIC finds a bridge that forwards
     # nothing for the first minute or so, and nothing on screen would
     # otherwise connect that to its failed DHCP.
@@ -5288,8 +5349,9 @@ SPECS = {
                  ("attach a VM with", 24, raw("attach")),
                  ("VMs", 0, raw("vms"))],
         "actions": {"n": "act_vnet_create", "D": "act_vnet_teardown",
+                    "u": "act_vnet_uplink",
                     "\n": "act_vlan_ports"},
-        "keys": ("n create the bridge   D remove it   "
+        "keys": ("n create the bridge   D remove it   u uplink   "
                  "ENTER add/remove a jack"),
         "empty": "the switch reported no VLANs",
     },

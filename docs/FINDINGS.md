@@ -210,7 +210,8 @@ PI7C9X2G304 PCIe packet switch, but the bridges land in their own groups (47/48/
 functioning across the box (48 ACS capabilities present). Nothing needs to be co-assigned to
 the VM, and no ACS-override patch is required.
 
-**The `def_media` finding is confirmed by hardware.** The I350s enumerate as the *Fiber* variant,
+**The `def_media` finding is confirmed by hardware** — or so it looked; the stock driver selects
+copper by itself on a current kernel, see the correction in §4d. The I350s enumerate as the *Fiber* variant,
 yet the switch's own ports report `MediaType RJ45`. Cisco's `igb` fork is what drives the
 copper/serdes media selection — the ServeTheHome thread's "NFVIS does some magic to make the
 RJ45s work" is exactly this.
@@ -463,9 +464,9 @@ both are patched into the same LAN. (An earlier revision of this document claime
 the I210 PHY via NC-SI. It does not.)
 
 **`GE0/0` and `GE0/1` are dual-media**: each is one I350 function fronted by both an RJ45 and an
-SFP cage — top row is `GE0/0`, bottom row is `GE0/1`. Under a stock in-tree `igb` both report
-`Supported ports: [ FIBRE ]` and `Port: FIBRE`, and **the RJ45 side will not link at all**.
-Selecting copper needs Cisco's `igb` fork and its `def_media` knob — see §5 Q3.
+SFP cage — top row is `GE0/0`, bottom row is `GE0/1`. **Both RJ45 sides link at 1000/Full on the
+stock in-tree `igb`** (kernel 7.0.14-15-pve); see the correction below. Before the port is brought
+up it reports `Supported ports: [ FIBRE ]`, `Port: FIBRE` and no link, whatever is plugged in.
 
 Confirmed positively by walking one 1000BASE-T copper SFP between the two cages and watching which
 function could read its EEPROM (`ethtool -m`) — the module identifies as
@@ -483,10 +484,43 @@ changed state in either position.** Together with the firmware's own refusal mes
 This is positive evidence rather than absence: an empty cage returns an I/O error, so a successful
 EEPROM read proves that cage is wired to that specific I350 function.
 
-Note the SFP cage is the *only* way to get a `GE0/x` port up on stock Proxmox, since the RJ45 side
-is unreachable without Cisco's `igb`. Otherwise MGMT CPU is the only usable uplink.
+#### Correction (2026-12-31): the RJ45 side works
 
-#### Why the RJ45 side is dead, precisely
+Measured on the 5412 under Proxmox 9.2.11, kernel 7.0.14-15-pve, stock `igb`, empty cages:
+
+```
+ethtool nic0                 Port: FIBRE, Link detected: no      (port still down, cable in)
+ip link set nic0 up
+dmesg   igb 0000:02:00.0 nic0: MAS: changing media to copper
+        igb 0000:02:00.0 nic0: Reset adapter
+        igb 0000:02:00.0 nic0: igb: nic0 NIC Link is Up 1000 Mbps Full Duplex, Flow Control: RX
+ethtool nic0                 Supported ports: [ TP ], Port: Twisted Pair, 1000Mb/s
+```
+
+`02:00.1` (`GE0/1`) did the same. MAS is the I350's own media auto-select, and the in-tree driver
+handles it, so no `def_media` knob is needed. `GE0/0` then carried a PoE device on `GE1/0` to the
+LAN as an uplink of `swbr0`.
+
+**The SFP side carries traffic too** (same day, same kernel). With a 1G module put in the `GE0/0`
+cage while the port was up as the uplink:
+
+```
+dmesg   igb 0000:02:00.0 nic0: MAS: changing media to fiber/serdes
+        igb 0000:02:00.0 nic0: igb: nic0 NIC Link is Up 1000 Mbps Full Duplex, Flow Control: None
+ethtool nic0                 Supported ports: [ FIBRE ], Port: FIBRE, 1000Mb/s, Link detected: yes
+```
+
+The port changed over with no command and stayed in `swbr0`. The PoE device on `GE1/0` was
+reachable through it: 400 of 400 1400-byte pings returned, no rx/tx/CRC errors. Moving
+the cable and module to the `GE0/1` cage and running `encs-switch-vnet uplink GE0/1` gave the same
+result: 1000/Full, 400 of 400, no errors. `ethtool -m` read all `ff` in the `GE0/0` cage and real
+module data in `GE0/1`; the link did not depend on it. A port with both jacks cabled is untested.
+
+What is not known is why the first test failed. It was on kernel 6.8.12-41-pve; it may be the
+kernel, or the port may have been read while administratively down, which looks identical to a dead
+one. The old result is kept below because its measurements are real. Its conclusion is not.
+
+#### The earlier result on Proxmox 8.4 (conclusion superseded)
 
 Cisco documents these as dual-media with **fiber taking priority over copper when both are live at
 boot**. That is not the mechanism at work under Proxmox, and the distinction matters — do not
@@ -500,8 +534,8 @@ never linked. The reason is further down the stack:
 | in-tree `igb` params are `max_vfs` and `debug` only | **no `def_media` knob**; nothing to override with |
 | driver `igb` 6.8.12-41-pve, NVM `1.63, 0x80000e2f` | stock Proxmox 8.4 kernel driver |
 
-So on stock Proxmox the copper connector is not deprioritised — it is simply not exposed. Media
-priority is a Cisco-`igb`/NFVIS behaviour and is **not verified here**.
+The conclusion drawn from this was that the copper connector is not exposed at all; see the
+correction above. Media priority is a Cisco-`igb`/NFVIS behaviour and is **not verified here**.
 
 For context on the NFVIS side (reported, not verified by this project): NFVIS 3.10+ binds `GE0-0`
 to `wan-br` with DHCP enabled out of the box, which is why `GE0/0` is "the WAN port" in Cisco's
@@ -562,8 +596,8 @@ hardware the SMBIOS product name is already `ENCS5412/K9`, so it passes natively
   `remote_boot.h` + the exported function list above. Then package as DKMS.
 - **Cisco's `i40e`/`igb` forks** — will *not* build on kernel 6.8. The i40e base is from 2016;
   no kcompat shim stretches 8 years. But mainline 6.8 has perfectly good in-tree `i40e`/`igb`,
-  so the XL710 backplane links and SFP ports work. What you lose is the `def_media` RJ45
-  selection and floating-VEB hardware service chaining.
+  so the XL710 backplane links and SFP ports work. What you lose is the
+  floating-VEB hardware service chaining.
 
 ### Recommended path for Proxmox
 
@@ -608,8 +642,8 @@ i.e. the kernel did *not* assign them, the module did. Whether that is reproduci
 under VFIO is the open question.
 
 Cisco's forked `i40e` (2016 base) will not build on 6.8 either, but in-tree `i40e` drives the X710
-backplane fine. The open question there is whether in-tree `igb` can work the G0/G1 RJ45s without
-the `def_media` patch — the ports enumerate as *Fiber*, so possibly not.
+backplane fine. In-tree `igb` works the G0/G1 RJ45s too, without the `def_media` patch — measured
+on kernel 7.0, see the correction in §4d.
 
 **Verdict:** native Proxmox is a reverse-engineering project of days-to-weeks with genuine
 uncertainty. The VM is an afternoon. Recommended play: file the Cisco GPL request now (costs

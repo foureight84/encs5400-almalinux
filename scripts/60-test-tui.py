@@ -18,6 +18,7 @@ there. Run it on the box before believing a new view works.
 
     python3 scripts/60-test-tui.py [-v]
 """
+import builtins
 import importlib.util
 import os
 import sys
@@ -1221,6 +1222,43 @@ def test_vnet_view():
     check(any("lan-br" in x or "not created" in x or "up," in x
               for x in lines),
           "and says which of the two states it is in")
+
+    up = {"bridge": "swbr0", "backplane": "nic5", "bridge_up": True,
+          "members": ["nic0", "nic5"], "mgmt_if": "sw2363", "mgmt_up": True}
+    check(any("uplink: none" in x for x in t.vnet_summary(up)),
+          "no uplink is stated, with the key that sets one")
+    up["uplinks"] = [("GE0/0", "nic0", "link up")]
+    lines = t.vnet_summary(up)
+    check(any("GE0/0 (nic0), link up" in x for x in lines),
+          "the uplink is named by its panel label, with its link")
+    check(not any("not applied" in x for x in lines), "and is live")
+    up["members"] = ["nic5"]
+    check(any("run ifreload -a" in x for x in t.vnet_summary(up)),
+          "written but not applied says so")
+
+    # u hands the tool the panel label that was picked, and nothing on ESC.
+    ui, asked = headless_ui(sw), []
+    ui.extra = lambda: {"bridge_up": True}
+    ui.suspend, ui.refresh_data = lambda fn: fn(), lambda *a, **k: None
+    real = (vn.uplink_ports, vn.link_word, vn.cmd_uplink)
+    typed, builtins.input = builtins.input, lambda *_: "yes"
+    try:
+        vn.uplink_ports = lambda: [("GE0/0", "nic0"), ("GE0/1", "nic3")]
+        vn.link_word = lambda n: "idle"
+        vn.cmd_uplink = lambda a: asked.append((a.port, a.yes))
+        for key, want in (("1", "GE0/1"), ("n", "none")):
+            ui.prompt = lambda *a, **k: key
+            asked.clear()
+            ui.act_vnet_uplink()
+            check(asked == [(want, False), (want, True)],
+                  f"{key} previews, then writes, {want}")
+        ui.prompt = lambda *a, **k: None
+        asked.clear()
+        ui.act_vnet_uplink()
+        check(asked == [], "ESC changes nothing")
+    finally:
+        vn.uplink_ports, vn.link_word, vn.cmd_uplink = real
+        builtins.input = typed
 
 
 def test_menu():

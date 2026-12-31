@@ -12,8 +12,11 @@ firmware accepts the write. Run it on the box before believing either.
 
     python3 scripts/64-test-vnet.py [-v]
 """
+import contextlib
 import importlib.util
+import io
 import os
+import re
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
@@ -89,6 +92,106 @@ iface sw2363 inet static
     vlan-id 2363
     mtu 9216
 """
+
+
+# The same machine as Proxmox 9 writes it: every NIC has a stanza, so the
+# backplane has two - Proxmox's and install.sh's.
+PVE = """\
+auto lo
+iface lo inet loopback
+
+iface nic4 inet manual
+
+auto vmbr0
+iface vmbr0 inet static
+\taddress 10.0.0.10/24
+\tgateway 10.0.0.1
+\tbridge-ports nic4
+\tbridge-stp off
+\tbridge-fd 0
+
+iface nic0 inet manual
+
+iface nic3 inet manual
+
+iface nic5 inet manual
+
+source /etc/network/interfaces.d/*
+
+auto nic5
+iface nic5 inet manual
+#X710 backplane link
+    mtu 9216
+
+auto sw2363
+iface sw2363 inet static
+    address 169.254.1.1/16
+    vlan-raw-device nic5
+    vlan-id 2363
+    mtu 9216
+"""
+
+
+class FakeHost:
+    """The real commands, run against a file in a temp directory."""
+
+    def __init__(self, text):
+        self.start = text
+
+    def __enter__(self):
+        self.d = tempfile.TemporaryDirectory()
+        fakes = {
+            "IFACES": os.path.join(self.d.name, "interfaces"),
+            "IFACES_NEW": os.path.join(self.d.name, "interfaces.new"),
+            "BACKUP_ROOT": os.path.join(self.d.name, "backup"),
+            "backplane_nic": lambda strict=True: "nic5",
+            "i40e_ports": lambda: ["nic1", "nic5"],
+            "uplink_ports": lambda: [("GE0/0", "nic0"), ("GE0/1", "nic3")],
+            "iface_exists": lambda n: n in ("nic0", "nic3", "nic4", "nic5"),
+            "bridge_members": lambda n: [],
+            "mgmt_bridge": lambda: "vmbr0",
+            "vm_users": lambda bridge=None: {}}
+        self.real = {k: getattr(v, k) for k in fakes}
+        for k, f in fakes.items():
+            setattr(v, k, f)
+        with open(v.IFACES, "w") as f:
+            f.write(self.start)
+        return self
+
+    def __exit__(self, *a):
+        for k, f in self.real.items():
+            setattr(v, k, f)
+        self.d.cleanup()
+
+    def text(self):
+        with open(v.IFACES) as f:
+            return f.read()
+
+    def write(self, text):
+        with open(v.IFACES, "w") as f:
+            f.write(text)
+
+    def go(self, fn, **kw):
+        args = dict(yes=True, reload=False, force=False)
+        args.update(kw)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            fn(type("args", (), args)())
+        return out.getvalue()
+
+
+def stanzas(text, name):
+    """Live `iface name` definitions - more than one is a broken file."""
+    return len(re.findall(rf"^iface {name} ", text, re.M))
+
+
+def check_exits(fn, needle, what):
+    try:
+        fn()
+    except SystemExit as e:
+        check(needle in str(e.code), what)
+        return
+    check(False, what)
 
 
 # ========================================================= the stanza file
@@ -220,6 +323,151 @@ def test_teardown_restores_the_original():
     check("169.254.1.1/16" in fresh and "vlan-id 2363" in fresh,
           "the fallback keeps the address and VLAN id")
     check("bridge" not in fresh, "the fallback mentions no bridge at all")
+
+
+def test_uplink_lifecycle():
+    print("\n== uplink: init, set, change, remove, teardown")
+    with FakeHost(PVE) as h:
+        h.go(v.cmd_init)
+        plain = h.text()
+        check("    bridge-ports nic5\n" in plain,
+              "init on its own adds no uplink")
+        h.go(v.cmd_uplink, port="GE0/0", yes=False)
+        check(h.text() == plain, "without --yes nothing is written")
+
+        h.go(v.cmd_uplink, port="GE0/0")
+        one = h.text()
+        check("    bridge-ports nic5 nic0\n" in one, "GE0/0 joins the bridge")
+        port = one.split("auto nic0")[1].split("\nauto ")[0]
+        check("bridge-access 1" in port,
+              "and carries VLAN 1 only - 2363 must not leave the box")
+        check("auto nic0" in one, "and comes up at boot")
+        for n in ("nic0", "nic3", "nic5", "swbr0", "sw2363", "vmbr0"):
+            check(stanzas(one, n) == 1, f"{n} is defined exactly once")
+        check(v.parse_uplinks(one, "nic5") == ["nic0"], "it reads back")
+
+        # The bug this exists for: a second init used to drop the uplink.
+        h.go(v.cmd_init)
+        check(h.text() == one, "init again changes nothing")
+
+        h.go(v.cmd_uplink, port="ge0/1")
+        two = h.text()
+        check("    bridge-ports nic5 nic3\n" in two, "GE0/1 replaces GE0/0")
+        check("\niface nic0 inet manual\n" in two
+              and "auto nic0" not in two, "GE0/0 is a plain NIC again")
+
+        h.go(v.cmd_uplink, port="none")
+        check(h.text() == plain, "none returns to exactly what init wrote")
+
+        h.go(v.cmd_uplink, port="GE0/0")
+        out = h.go(v.cmd_teardown)
+        check(h.text() == PVE, "teardown restores the original, byte for byte")
+        check("GE0/0" in out or "nic0" in out, "and says the uplink goes too")
+
+
+def test_uplink_after_the_gui_rewrote_the_file():
+    print("\n== uplink: markers gone")
+
+    def gui(text):
+        # PVE drops top-level comments; ones inside a stanza survive.
+        out, inside = [], False
+        for line in text.splitlines():
+            if line.startswith(("auto ", "iface ", "source ")):
+                inside = line.startswith("iface ")
+            if not line.strip():
+                inside = False
+            if line.startswith("#") and not inside:
+                continue
+            out.append(line)
+        return "\n".join(out) + "\n"
+
+    with FakeHost(PVE) as h:
+        h.go(v.cmd_init)
+        h.go(v.cmd_uplink, port="GE0/0")
+        h.write(gui(h.text()))
+        check(v.BEGIN not in h.text(), "(the markers really are gone)")
+        loose = h.text()
+        h.go(v.cmd_init)
+        check(v.parse_uplinks(h.text(), "nic5") == ["nic0"],
+              "init keeps the uplink")
+        for n in ("nic0", "nic5", "swbr0", "sw2363"):
+            check(stanzas(h.text(), n) == 1, f"{n} is defined exactly once")
+
+        h.write(loose)
+        h.go(v.cmd_uplink, port="GE0/1")
+        check(v.parse_uplinks(h.text(), "nic5") == ["nic3"]
+              and "auto nic0" not in h.text() and stanzas(h.text(), "nic0") == 1,
+              "changing it leaves nothing behind on the old port")
+
+        # Teardown used to append to the text it had just cleaned up, so
+        # the bridge stayed and the VLAN was defined twice.
+        h.write(loose)
+        h.go(v.cmd_teardown)
+        end = h.text()
+        check("swbr0" not in re.sub("#.*", "", end), "teardown removes swbr0")
+        check(stanzas(end, "sw2363") == 1 and stanzas(end, "nic5") == 1,
+              "with one management VLAN and one backplane stanza left")
+        check("vlan-raw-device nic5" in end, "back on the bare NIC")
+        check("10.0.0.10/24" in end, "and the management address kept")
+
+
+def test_uplink_refusals():
+    print("\n== uplink: what it will not take")
+    with FakeHost(PVE) as h:
+        check_exits(lambda: h.go(v.cmd_uplink, port="GE0/0"), "init",
+                    "no bridge yet -> says to run init")
+        h.go(v.cmd_init)
+        before = h.text()
+        check_exits(lambda: h.go(v.cmd_uplink, port="nic5"), "switch itself",
+                    "the backplane NIC")
+        check_exits(lambda: h.go(v.cmd_uplink, port="nic1"), "switch itself",
+                    "the other X710 function - te1, a loop inside the box")
+        check_exits(lambda: h.go(v.cmd_uplink, port="nope9"), "network card",
+                    "a name that is not a NIC")
+        check(h.text() == before, "none of them wrote anything")
+        h.write(before.replace("iface nic0 inet manual",
+                               "iface nic0 inet static\n\taddress 10.9.9.9/24"))
+        check_exits(lambda: h.go(v.cmd_uplink, port="GE0/0"), "address",
+                    "a port with its own address")
+        v.uplink_ports = lambda: []
+        check_exits(lambda: h.go(v.cmd_uplink, port="GE0/0"), "cannot tell",
+                    "panel names when the I350 cannot be identified")
+    check(v.nic_conflict(PVE, "nic4") == "vmbr0 already uses it",
+          "the management bridge's own port")
+    check(v.nic_conflict(PVE + "\niface nic0.20 inet manual\n", "nic0"),
+          "a port with a VLAN on it")
+    check(v.nic_conflict(PVE, "nic0") is None, "a free port is accepted")
+
+
+def test_uplink_ports():
+    print("\n== which NIC is GE0/0")
+
+    def tree(d, nics):
+        for name, pci, dev in nics:
+            real = os.path.join(d, "pci", pci)
+            os.makedirs(real)
+            open(os.path.join(real, "vendor"), "w").write("0x8086\n")
+            open(os.path.join(real, "device"), "w").write(dev + "\n")
+            os.makedirs(os.path.join(d, "net", name))
+            os.symlink(real, os.path.join(d, "net", name, "device"))
+        return os.path.join(d, "net")
+
+    # As read from the 5412: names do not follow PCI order.
+    panel = [("nic0", "0000:02:00.0", "0x1522"),
+             ("nic3", "0000:02:00.1", "0x1522"),
+             ("nic4", "0000:0f:00.0", "0x1533"),
+             ("nic5", "0000:08:00.1", "0x1581")]
+    with tempfile.TemporaryDirectory() as d:
+        check(v.uplink_ports(tree(d, panel)) == [("GE0/0", "nic0"),
+                                                 ("GE0/1", "nic3")],
+              "the I350 functions, by PCI address")
+    with tempfile.TemporaryDirectory() as d:
+        check(v.uplink_ports(tree(d, panel + [
+            ("nic7", "0000:05:00.0", "0x1521"),
+            ("nic8", "0000:05:00.1", "0x1521")])) == [],
+              "a second I350 (a NIM card) -> no guess")
+    with tempfile.TemporaryDirectory() as d:
+        check(v.uplink_ports(tree(d, panel[2:])) == [], "no I350 -> nothing")
 
 
 def test_mgmt_comment():
@@ -432,14 +680,24 @@ def test_staged_gui_changes():
     finally:
         v.IFACES_NEW = real
 
-    src = open(os.path.join(BUNDLE, "encs-switch-vnet")).read()
-    # Both commands write /etc/network/interfaces, so both have to check.
-    for fn in ("def cmd_init", "def cmd_teardown"):
-        body = src.split(fn)[1].split("\ndef ")[0]
-        check("staged_gui_changes()" in body,
-              f"{fn[4:]} refuses to write while a GUI change is staged")
-        check('"force"' in body or "force" in body,
-              f"{fn[4:]} has an override for it")
+    # Every command that writes /etc/network/interfaces has to check.
+    with FakeHost(PVE) as h:
+        h.go(v.cmd_init)
+        before = h.text()
+        open(v.IFACES_NEW, "w").write("auto lo\n")
+        for fn, kw in ((v.cmd_teardown, {}),
+                       (v.cmd_uplink, {"port": "GE0/0"})):
+            check_exits(lambda: h.go(fn, **kw), "staged",
+                        f"{fn.__name__} refuses while a GUI change is staged")
+        check(h.text() == before, "and writes nothing")
+        h.go(v.cmd_uplink, port="GE0/0", force=True)
+        check(h.text() != before, "--force overrides")
+    with FakeHost(PVE) as h:
+        open(v.IFACES_NEW, "w").write("auto lo\n")
+        check_exits(lambda: h.go(v.cmd_init), "staged",
+                    "cmd_init refuses while a GUI change is staged")
+        check(h.text() == PVE, "and writes nothing either")
+
 
 
 def test_vm_parsing():
@@ -608,7 +866,10 @@ def test_backplane_replay_file():
 def main():
     for fn in (test_render, test_block_in_the_main_file,
                test_comment_out_legacy,
-               test_teardown_restores_the_original, test_mgmt_comment,
+               test_teardown_restores_the_original,
+               test_uplink_lifecycle,
+               test_uplink_after_the_gui_rewrote_the_file,
+               test_uplink_refusals, test_uplink_ports, test_mgmt_comment,
                test_every_stanza_is_labelled, test_prune_backplane_replay,
                test_startup_plan, test_boot_unit_ships_and_is_ordered,
                test_staged_gui_changes,
