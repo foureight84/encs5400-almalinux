@@ -5,7 +5,10 @@ NFVIS did it, and how to take it out again. The router is
 [OpenWrt](https://openwrt.org) in a small Proxmox VM called `ENCS-OpenWRT`. The
 tools download it, set it up and start it.
 
-Proxmox only. You need the host tools 0.2.5-rc4 or newer, the `swbr0` bridge
+This is for Proxmox. On ESXi you can build the same thing yourself: see [On ESXi,
+by hand](#on-esxi-by-hand), which still needs testing.
+
+You need the host tools 0.2.5-rc4 or newer, the `swbr0` bridge
 (`n` in the TUI's vnet view), and internet on the Proxmox host the first time.
 
 - [Do you need it?](#do-you-need-it)
@@ -18,6 +21,7 @@ Proxmox only. You need the host tools 0.2.5-rc4 or newer, the `swbr0` bridge
 - [When something is wrong](#when-something-is-wrong)
 - [From a shell](#from-a-shell)
 - [How it works](#how-it-works)
+- [On ESXi, by hand](#on-esxi-by-hand)
 
 ## Do you need it?
 
@@ -253,3 +257,231 @@ and its [documentation](https://openwrt.org/docs/start) applies.
 
 To use OPNsense, VyOS or another router instead, see
 [Another router](../README.md#another-router) in the README.
+
+## On ESXi, by hand
+
+> **Testing needed.** Nobody has run these steps on ESXi yet. They are written
+> from our [ESXi guide](ESXI.md), which was tested on a real ENCS 5412 with ESXi
+> 8.0 U3, and from the router VM on Proxmox. Each step says what it should
+> achieve and how to check it, so if a command is wrong, you can tell, and do it
+> your own way. Please
+> [tell us](https://github.com/foureight84/encs5400-almalinux/issues) what you
+> had to change.
+
+The tools on this page do not work on ESXi: no `R` key, no `encs-switch-vnet
+router`. You build the same thing yourself:
+
+```
+device -> GE1/x -> switch -> vSwitchENCS -> ENCS-OpenWRT -> vSwitchWAN -> GE0/0 -> your network or modem
+                             (encs-lan)                     (encs-wan)
+```
+
+**The one rule:** the router hands out addresses on its first network card. That
+card must only ever reach the front ports, and no `GE1/x` port may be cabled to
+your own network while the router is on.
+
+**Before you start**, finish [the ESXi guide](ESXI.md) up to step 8. The switch
+must be up, `vSwitchENCS` and the port group `encs-lan` must exist, and the front
+ports you want must be enabled and saved in `encs-switch-tui`. They are off after
+a cold start until something turns them on.
+
+### Step 1: a virtual switch for GE0/0
+
+**Goal:** `GE0/0` gets a virtual switch of its own, with nothing on it but the
+router's outside card. It must not join `vSwitchENCS`. ESXi treats two network
+ports on one vSwitch as two ways to the same network, and does not pass traffic
+from one to the other. Some VMs would then use the wrong one.
+
+First find out which `vmnic` is `GE0/0`. On our 5412 under Proxmox it is PCI
+address `0000:02:00.0`, and `GE0/1` is `0000:02:00.1`. The management jack is
+`0000:0f:00.0`; **leave that one alone**, or you lose access to ESXi.
+
+```sh
+esxcli network nic list                  # find the vmnic at 0000:02:00.0
+esxcli network vswitch standard list     # it must not be an uplink of any vSwitch
+```
+
+To be sure, unplug the cable in `GE0/0` and see which one goes to `Down`. Then,
+with your own number instead of `vmnic0`:
+
+```sh
+# a new, empty virtual switch
+esxcli network vswitch standard add --vswitch-name=vSwitchWAN
+# GE0/0 becomes its way out
+esxcli network vswitch standard uplink add --uplink-name=vmnic0 --vswitch-name=vSwitchWAN
+# a port group for the router's outside card to plug into
+esxcli network vswitch standard portgroup add --portgroup-name=encs-wan --vswitch-name=vSwitchWAN
+```
+
+**Check:** `esxcli network vswitch standard list` shows `vSwitchWAN` with one
+uplink and the port group `encs-wan`. `vSwitch0` and `vSwitchENCS` look the same
+as before.
+
+### Step 2: the OpenWrt disk
+
+**Goal:** the official OpenWrt image as a disk that ESXi can use. OpenWrt has no
+ready-made one, so you convert it on a Linux machine with `qemu-img` (package
+`qemu-utils`).
+
+```sh
+V=25.12.7
+F=openwrt-$V-x86-64-generic-ext4-combined.img
+curl -fsSLO https://downloads.openwrt.org/releases/$V/targets/x86/64/$F.gz
+# must print OK: this is the file we tested with
+echo "968ef1e1c9aaa312048a13f175c9fe98de758b304fffa08cb9e61e182fca4821  $F.gz" | sha256sum -c
+gunzip $F.gz
+# a round size, because VMware disks should be whole megabytes. OpenWrt itself
+# keeps using about 100 MB of it, and needs 23
+qemu-img resize -f raw $F 1G
+# streamOptimized is VMware's format for uploading, not for running
+qemu-img convert -f raw -O vmdk -o subformat=streamOptimized $F openwrt-upload.vmdk
+```
+
+Copy it to the ESXi host and unpack it there into a disk a VM can run from.
+Change `datastore1` if yours has another name:
+
+```sh
+scp openwrt-upload.vmdk root@<esxi>:/vmfs/volumes/datastore1/
+ssh root@<esxi>
+cd /vmfs/volumes/datastore1
+mkdir -p encs-openwrt
+vmkfstools -i openwrt-upload.vmdk -d thin encs-openwrt/openwrt.vmdk
+rm openwrt-upload.vmdk
+```
+
+**Check:** the folder holds a small `openwrt.vmdk` and a large
+`openwrt-flat.vmdk`.
+
+### Step 3: the VM
+
+**Goal:** a small VM that boots from that disk, with its **first** card on the
+front ports and its **second** on `GE0/0`. In the ESXi web page, *Create /
+Register VM → Create a new virtual machine*:
+
+| Setting | Value | Why |
+|---|---|---|
+| Name | `ENCS-OpenWRT` | step 5 finds it by this name, so no spaces |
+| Guest OS | Linux, *Other 5.x or later Linux (64-bit)* | only a hint for ESXi |
+| CPU, memory | 1 or 2, 256 MB | what we use on Proxmox |
+| Hard disk | remove the new one, add *Existing hard disk*, `encs-openwrt/openwrt.vmdk` | |
+| SCSI controller | VMware Paravirtual | OpenWrt has this driver built in |
+| Network adapter 1 | `encs-lan`, VMXNET 3 | inside, the front ports |
+| Network adapter 2 | `encs-wan`, VMXNET 3, **untick *Connect at power on*** | outside. Stays unplugged until step 4 has set it up |
+| VM options → Boot → Firmware | **BIOS** | this image does not boot with EFI |
+
+`encs-lan` has no VLAN ID, so the router sees only VLAN 1 of the switch. That
+keeps it, and everything behind it, away from the switch's management in VLAN
+2363. Do not give it a port group with VLAN ID 4095, which means all of them.
+
+### Step 4: set up OpenWrt
+
+**Goal:** an address range that differs from your own network, and a password. A
+fresh OpenWrt has no password, uses `192.168.1.1`, and hands out addresses on its
+first card right away.
+
+Unplug everything from `GE1/x`, start the VM, open its console and press ENTER.
+
+```sh
+# is the first card really the one on encs-lan? Compare with the MAC addresses
+# that ESXi shows for network adapter 1 and 2
+cat /sys/class/net/eth0/address      # must be adapter 1
+cat /sys/class/net/eth1/address      # must be adapter 2
+```
+
+**If they are the other way around, stop.** Swap the two port groups in the VM's
+settings, and look again. Then:
+
+```sh
+uci -q delete network.lan.ipaddr                 # drop the standard address
+uci set network.lan.ipaddr='10.54.0.1/24'        # the router's own, for devices behind it
+uci set system.@system[0].hostname='ENCS-OpenWRT'
+uci commit                                       # save
+passwd                                           # choose a password
+reboot
+```
+
+To open its web page and SSH from your own network as well, add this rule before
+you restart. Use your own range. **Leave it out if `GE0/0` goes to a modem.**
+
+```sh
+uci set firewall.encs_manage=rule
+uci set firewall.encs_manage.name='Manage from your network'
+uci set firewall.encs_manage.src='wan'
+uci set firewall.encs_manage.src_ip='192.168.1.0/24'
+uci set firewall.encs_manage.proto='tcp'
+uci set firewall.encs_manage.dest_port='22 80 443'
+uci set firewall.encs_manage.target='ACCEPT'
+uci commit firewall
+```
+
+After the restart, edit the VM: tick *Connect* and *Connect at power on* for
+adapter 2. Then plug your devices back into `GE1/x`.
+
+**Check**, in the console:
+
+```sh
+uci get network.lan.ipaddr                       # 10.54.0.1/24
+ifstatus wan | grep '"address"'                  # an address from your network or modem
+ping -c 3 1.1.1.1                                # the internet
+cat /tmp/dhcp.leases                             # devices on GE1/x, with 10.54.0.x
+```
+
+From here on, [First login](#first-login) and [Getting to
+things](#getting-to-things) apply, except for what they say about the TUI.
+
+### Step 5: start it after the switch
+
+**Goal:** after a power cut, ESXi starts the switch first and the router once the
+switch is up. The start-up script from [step 8 of the ESXi
+guide](ESXI.md#8-boot-ordering--and-coming-back-from-a-power-cut-on-your-own) does
+that for every VM in `START_AFTER`. It does not change an entry that is already
+there, so look at what you have, remove it, and add it again with **all** VMs
+that need the switch. If your switch VM is not called `encs-switch`, put
+`VM="its-name"` in front as well.
+
+```sh
+cd /vmfs/volumes/datastore1/encs-esxi
+grep START_AFTER /etc/rc.local.d/local.sh        # what is there now
+sh encs-esxi-bootstrap remove-hook
+START_AFTER="ENCS-OpenWRT" sh encs-esxi-bootstrap install-hook
+```
+
+Do not put the router in ESXi's own autostart list as well: it would start before
+the switch.
+
+**Check:** `grep START_AFTER /etc/rc.local.d/local.sh` names your VM.
+
+### Going back
+
+Shut down the VM, and take it out of `START_AFTER` as in step 5. To remove the
+rest:
+
+```sh
+esxcli network vswitch standard portgroup remove --portgroup-name=encs-wan --vswitch-name=vSwitchWAN
+esxcli network vswitch standard remove --vswitch-name=vSwitchWAN
+```
+
+ESXi cannot connect `GE0/0` to the front ports without a router. What you can do,
+**only with the router off**, is run one cable from a `GE1/x` port to your own
+network.
+
+### What needs testing
+
+Done: the disk from step 2, unpacked with `qemu-img` instead of `vmkfstools`,
+starts on a virtual machine with VMware's disk controller and network cards (QEMU
+on Proxmox, 2026-12-31). The cards came up
+in the right order, the commands of step 4 worked up to the firewall rule, and the
+settings survived a restart. That rule is the one the Proxmox tools use.
+
+| | What to look for |
+|---|---|
+| Step 1 | Is `GE0/0` at `0000:02:00.0` in ESXi too? Does it get a link, with a cable in its network jack and with an SFP? |
+| Step 2 | Does `vmkfstools -i` take the file? |
+| Step 3 | Does the VM start with these settings? Is adapter 1 `eth0`? |
+| Step 4 | Does a device on `GE1/x` get a `10.54.0.x` address and reach the internet? |
+| **Safety** | With the router on, does a device on your **own** network still get its address from your own router only? |
+| Step 5 | Does everything come back by itself after the power cord was out for 30 seconds? |
+| Modem | Does it work with `GE0/0` straight on a modem? Not tested on Proxmox either |
+
+When you report back, please add your ESXi version and build (`vmware -vl`) and
+your ENCS model.

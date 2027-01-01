@@ -997,6 +997,7 @@ or use the commands by hand.
 | `encs-switch-vnet init/teardown/startup` | **not applicable** | `encs-esxi-vnet` and `vim-cmd` do these jobs; the Proxmox subcommands refuse to run here |
 | `install.sh` (host side) | `encs-esxi/install.sh` | passthrough + vSwitch only — the tools stay in the VM |
 | — | `encs-esxi/uninstall.sh` | no Proxmox equivalent; ESXi needs one more |
+| Router VM (`router on`, `R` in the TUI) | by hand, **testing needed** | [ROUTER.md](ROUTER.md#on-esxi-by-hand) |
 | Guest boot ordering | autostart delay | step 8 |
 | GUI bridge picker with a comment explaining which is which | portgroup names | `encs-lan*` vs `VM Network` is the same hint, weaker |
 | Host tool updates (`encs-switch-tui --update`) | works, inside the VM | needs the VM to reach github.com |

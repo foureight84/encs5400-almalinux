@@ -696,7 +696,8 @@ Its password is shown once, so write it down.
 
 **[docs/ROUTER.md](docs/ROUTER.md) is the guide**: setting it up step by step, the
 first login, reaching devices behind it, every option, and what to do when
-something is wrong. Before you start:
+something is wrong. It also has steps to do this by hand on ESXi, which nobody has
+tested yet. Before you start:
 
 - **Never cable a `GE1/x` port to your own network while the router is on.** It
   hands out addresses on those ports, and would do so for your whole network.

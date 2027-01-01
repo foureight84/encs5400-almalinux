@@ -96,6 +96,8 @@ made=900 try "a variable called made" "nothing changed" create --id 920; untouch
     for d in README.md docs/ROUTER.md; do
         is "$d names the version it installs" "$(grep -oE 'OpenWrt [0-9]+\.[0-9.]+[0-9]|\*\*[0-9]+\.[0-9]+\.[0-9]+\*\*' "$HERE/../$d" | tr -d '*' | sed 's/OpenWrt //' | sort -u)" "$VER"
     done
+    is "the ESXi steps use that version" "$(grep '^V=' "$HERE/../docs/ROUTER.md")" "V=$VER"
+    is "and its checksum" "$(grep -c "$SHA" "$HERE/../docs/ROUTER.md")" 1
     # shellcheck disable=SC2034
     isolate=0 manage=''; is "nothing opened unless asked" "$(first_boot a b | grep -c 'firewall')" 0
     exit $f
