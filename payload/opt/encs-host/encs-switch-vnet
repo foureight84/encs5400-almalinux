@@ -40,6 +40,9 @@ the cold-boot replay puts it back.
     encs-switch-vnet uplink GE0/0        connect the front ports to whatever
                                          is cabled to GE0/0 (= wan side)
     encs-switch-vnet uplink none         disconnect them again
+    encs-switch-vnet router on           put a router VM between the front
+                                         ports and GE0/x, as NFVIS did
+    encs-switch-vnet router off          take it out again, and keep the VM
     encs-switch-vnet startup             boot ordering, so guests wait for
                                          the ASIC instead of racing it
     encs-switch-vnet teardown            undo init - VMs go back to vmbr0
@@ -58,12 +61,18 @@ removed by `teardown`: Proxmox shows it as that interface's comment, so
 the next person picking a bridge in the GUI is told which one is which.
 """
 import argparse
+import contextlib
 import difflib
+import fcntl
+import functools
 import glob
 import importlib.util
+import ipaddress
+import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -74,6 +83,9 @@ from importlib.machinery import SourceFileLoader
 # a name that sorts away from the Proxmox-managed bridges makes it obvious in
 # `ip -br link` which one is the switch backplane.
 BRIDGE = os.environ.get("ENCS_BRIDGE", "swbr0")
+# The stand-in for NFVIS's wan-br, and it exists only while a router VM owns
+# GE0/0 or GE0/1. That is what makes the file say which mode this host is in.
+WAN_BRIDGE = os.environ.get("ENCS_WAN_BRIDGE", "wanbr0")
 MGMT_IF = os.environ.get("VLAN_IF", "sw2363")
 MGMT_ADDR = os.environ.get("HOST_IP", "169.254.1.1")
 MTU = os.environ.get("MTU", "9216")
@@ -100,6 +112,7 @@ MARKER = "# --- managed by encs-switch-vnet"
 
 VMCONF = "/etc/pve/qemu-server"
 BACKUP_ROOT = "/var/backups/encs-switch"
+LOCK = "/run/encs-switch-vnet.lock"
 
 ACCESS, GENERAL, TRUNK = "11", "10", "12"
 
@@ -303,6 +316,12 @@ def comment_uplink(label, bridge=BRIDGE):
             f"to that same network - that is a loop.")
 
 
+def comment_wan(label):
+    return (f"#{label}: outside network of the router VM, the NFVIS wan-br "
+            f"equivalent. The GE1/x front ports are not on it. Changed by "
+            f"encs-switch-vnet router.")
+
+
 def mgmt_comment(bridge=BRIDGE):
     """The line added to the management bridge's stanza while BRIDGE exists.
 
@@ -370,7 +389,17 @@ def host_status():
             "vnets": parse_vnets(read(IFACES)),
             "uplinks": [(uplink_label(n), n, link_word(n))
                         for n in parse_uplinks(read(IFACES), bp)],
+            "wan": [(uplink_label(n), n, link_word(n))
+                    for n in parse_wan(read(IFACES))],
+            "router": find_router(),
+            "problem": live_problem(read(IFACES), bp),
             "users": vm_users()}
+
+
+def is_card(name):
+    """A network card or a bond of them, not a VM's port or a tunnel."""
+    return any(os.path.exists(f"/sys/class/net/{name}/{x}")
+               for x in ("device", "bonding"))
 
 
 def iface_exists(name):
@@ -386,7 +415,7 @@ def bridge_members(name):
 
 # =============================================== /etc/network/interfaces.d
 def render_managed(backplane, vnets, bridge=BRIDGE, mgmt_if=MGMT_IF,
-                   mgmt_addr=MGMT_ADDR, mtu=MTU, uplinks=()):
+                   mgmt_addr=MGMT_ADDR, mtu=MTU, uplinks=(), wan=()):
     """Our block of /etc/network/interfaces, from scratch, every time.
 
     vnets is [(name, vid)] - optional per-VLAN bridges for people who would
@@ -397,6 +426,10 @@ def render_managed(backplane, vnets, bridge=BRIDGE, mgmt_if=MGMT_IF,
     uplinks is [(ifname, panel label)] - host NICs joined to the bridge so
     the front ports reach the outside world. The bridge has no uplink unless
     the operator asked for one.
+
+    wan is the same shape: the NIC a router VM has to itself, on a bridge of
+    its own. Uplink or wan, never both - with both, the front ports would
+    have a way around the router.
 
     Pure function: everything it needs is an argument, so the tests can check
     the file without a backplane NIC to look at.
@@ -423,6 +456,24 @@ def render_managed(backplane, vnets, bridge=BRIDGE, mgmt_if=MGMT_IF,
               f"iface {name} inet manual",
               comment_uplink(label, bridge),
               "    bridge-access 1",
+              ""]
+    for name, label in wan:
+        L += [f"auto {name}",
+              f"iface {name} inet manual",
+              comment_wan(label),
+              ""]
+    if wan:
+        L += [f"auto {WAN_BRIDGE}",
+              f"iface {WAN_BRIDGE} inet manual",
+              comment_wan(", ".join(label for _, label in wan)),
+              "    bridge-ports " + " ".join(n for n, _ in wan),
+              "    bridge-stp off",
+              "    bridge-fd 0",
+              # This may be cabled straight to a modem. Without this line the
+              # HOST would take a public IPv6 address there, in front of any
+              # firewall.
+              f"    post-up echo 1 > "
+              f"/proc/sys/net/ipv6/conf/{WAN_BRIDGE}/disable_ipv6 || true",
               ""]
     L += [
          f"auto {bridge}",
@@ -573,6 +624,17 @@ def parse_uplinks(text, backplane, bridge=BRIDGE):
     return []
 
 
+def parse_wan(text):
+    """The NICs a router VM has to itself. Non-empty means router mode.
+
+    Goes by our comment as well as the name: a bridge somebody else called
+    wanbr0 is theirs, and "router off" would hand its NIC to the switch.
+    """
+    if "Changed by encs-switch-vnet router" not in text:
+        return []
+    return parse_uplinks(text, "none", WAN_BRIDGE)
+
+
 def current_uplinks(text, backplane):
     """parse_uplinks, minus names this host no longer has.
 
@@ -597,7 +659,8 @@ def nic_conflict(text, name, bridge=BRIDGE):
     working. Taking one that is already doing something is how a host drops
     off the network, so every existing use is a refusal, not a warning.
     """
-    cur = None
+    cur, mine = None, (None, bridge) + ((WAN_BRIDGE,) if parse_wan(text)
+                                        else ())
     for line in text.splitlines():
         m = re.match(r"\s*iface\s+(\S+)\s+\S+\s+(\S+)", line)
         if m:
@@ -608,7 +671,7 @@ def nic_conflict(text, name, bridge=BRIDGE):
                 return f"{cur} is a VLAN on top of it"
             continue
         m = re.match(r"\s*(\S+)\s+(.*)$", line)
-        if not m or cur in (None, bridge) or line.lstrip().startswith("#"):
+        if not m or cur in mine or line.lstrip().startswith("#"):
             continue
         key, words = m.group(1).replace("_", "-"), m.group(2).split()
         if key in ("bridge-ports", "bond-slaves", "ovs-ports", "ovs-bonds",
@@ -623,13 +686,21 @@ def nic_conflict(text, name, bridge=BRIDGE):
 _HOLE = "source @@encs-switch-vnet@@"
 
 
-def compose(text, backplane, vnets, uplinks):
+def compose(text, backplane, vnets, uplinks, wan=None):
     """The whole file with our block rebuilt. (new_text, moved, replaced).
 
     Puts back every stanza an earlier run commented out before commenting
     out the ones needed now. Changing GE0/0 for GE0/1 therefore returns
     GE0/0's own stanza as it was, with nothing left over from being a port.
+
+    wan=None keeps the router's port as the file has it, so that init and
+    named bridges cannot switch the mode by accident.
     """
+    if wan is None:
+        wan = [n for n in parse_wan(text) if iface_exists(n)]
+        for n in set(parse_wan(text)) - set(wan):
+            warn(f"{n}, the router's port, does not exist on this host any "
+                 f"more. Give it one: encs-switch-vnet router on --wan GE0/0")
     replaced = BEGIN in text and END in text
     if replaced:
         text = text.split(BEGIN)[0] + _HOLE + text.split(END, 1)[1]
@@ -637,15 +708,19 @@ def compose(text, backplane, vnets, uplinks):
         # No markers: either this is the first run, or the Proxmox GUI
         # rewrote the file and our stanzas are now loose in it. Old uplinks
         # go back to being plain NICs; the rest is commented out below.
-        old = set(parse_uplinks(text, backplane))
+        old = set(parse_uplinks(text, backplane)) | set(parse_wan(text))
+        if parse_wan(text):
+            old.add(WAN_BRIDGE)
         text, gone = strip_ifaces(text, old)
-        for n in gone:
+        for n in (g for g in gone if g != WAN_BRIDGE):
             text = text.rstrip("\n") + f"\n\niface {n} inet manual\n"
     text, _ = uncomment_legacy(text)
+    ours = {WAN_BRIDGE} if wan else set()
     text, moved = comment_out_legacy(
-        text, {backplane, MGMT_IF, BRIDGE} | set(uplinks))
+        text, {backplane, MGMT_IF, BRIDGE} | ours | set(uplinks) | set(wan))
     block = render_managed(backplane, vnets,
-                           uplinks=[(n, uplink_label(n)) for n in uplinks])
+                           uplinks=[(n, uplink_label(n)) for n in uplinks],
+                           wan=[(n, uplink_label(n)) for n in wan])
     if replaced:
         return text.replace(_HOLE, block), moved, True
     return upsert_block(text, block)[0], moved, False
@@ -841,13 +916,78 @@ def require_host_paths(what, *paths):
            "  only init/teardown/startup need a Proxmox host.\n"))
 
 
+def write_ifaces(text):
+    """Replace the file in one step. Written in place, a full disk or a power
+    cut would leave half a file, with vmbr0 in the other half."""
+    path = os.path.realpath(IFACES)
+    tmp = os.path.join(os.path.dirname(path), ".interfaces.encs-new")
+    try:
+        with open(tmp, "w") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        shutil.copymode(path, tmp)
+        os.replace(tmp, path)
+    except OSError as e:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        sys.exit(f"ERROR: could not write {IFACES}: {e}. This write did "
+                 f"not change it.")
+
+
+@contextlib.contextmanager
+def network_lock():
+    """The TUI and a shell must not change the network at the same time."""
+    try:
+        lock = open(LOCK, "w")
+    except OSError:
+        yield
+        return
+    with lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            sys.exit("ERROR: another encs-switch-vnet is changing the "
+                     "network right now. Nothing changed.")
+        yield
+
+
+def one_at_a_time(fn):
+    @functools.wraps(fn)
+    def locked(args):
+        if not getattr(args, "yes", False):
+            return fn(args)
+        with network_lock():
+            return fn(args)
+    return locked
+
+
+@contextlib.contextmanager
+def no_interrupt():
+    """Hold off Ctrl+C, here and in what we start, until the steps that
+    belong together are done."""
+    try:
+        old = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    except ValueError:          # not the main thread
+        yield
+        return
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, old)
+
+
 def backup(paths):
     stamp = time.strftime("%Y%m%d-%H%M%S")
     dest = os.path.join(BACKUP_ROOT, stamp)
-    os.makedirs(dest, exist_ok=True)
-    for p in paths:
-        if os.path.exists(p):
-            shutil.copy2(p, os.path.join(dest, os.path.basename(p)))
+    try:
+        os.makedirs(dest, exist_ok=True)
+        for p in paths:
+            if os.path.exists(p):
+                shutil.copy2(p, os.path.join(dest, os.path.basename(p)))
+    except OSError as e:
+        sys.exit(f"ERROR: could not make a backup in {dest}: {e}. The network "
+                 f"settings are as they were.")
     return dest
 
 
@@ -1049,7 +1189,10 @@ def vm_users(bridge=BRIDGE):
         vmid = os.path.basename(conf)[:-5]
         for nic, br, tag in parse_vm_nets(read(conf)):
             if br == bridge:
-                users.setdefault(tag, []).append(f"{vmid} {nic}")
+                # tag=1 is VLAN 1 too, only without the other VLANs that an
+                # untagged card gets along with it.
+                users.setdefault(None if tag == "1" else tag,
+                                 []).append(f"{vmid} {nic}")
     return users
 
 
@@ -1310,6 +1453,7 @@ def cmd_status(args):
     else:
         print(f"  {BRIDGE:<14}: {YELLOW}does not exist{OFF} - run "
               f"'encs-switch-vnet init'")
+    print(f"  {'mode':<14}: {mode_line(read(IFACES), bp)}")
     for n in parse_uplinks(read(IFACES), bp):
         print(f"  {'uplink':<14}: {uplink_name(n)}, {link_word(n)}"
               + ("" if n in bridge_members(BRIDGE) else
@@ -1369,6 +1513,9 @@ def cmd_status(args):
         print(f"  {RED}{tag:<6}{'NO SUCH VLAN':<13} {'-':<32}"
               f"{'bridge=' + BRIDGE + ',tag=' + tag:<30}{', '.join(who)}{OFF}")
     print(f"  {DIM}front ports: 1/0 = GE1/0 · * link up · x disabled{OFF}")
+    old = t.stale_vlan_save()
+    if old:
+        warn(t.stale_vlan_text(old))
     plan = startup_plan(vm_inventory(), our_bridges(), bootstrap_vmid(),
                         90)
     if plan:
@@ -1383,6 +1530,7 @@ def cmd_status(args):
     return 0
 
 
+@one_at_a_time
 def cmd_init(args):
     require_host_paths("init", IFACES)
     bp = backplane_nic()
@@ -1428,8 +1576,7 @@ def cmd_init(args):
     refuse_if_staged(args)
 
     dest = backup([IFACES])
-    with open(IFACES, "w") as f:
-        f.write(new_main)
+    write_ifaces(new_main)
     print(f"\n  {'replaced' if replaced else 'added'} the {BRIDGE} block "
           f"in {IFACES}")
     print(f"  backup in {dest}")
@@ -1473,14 +1620,14 @@ def pick_uplink(want, ports, backplane):
     return w, None
 
 
+@one_at_a_time
 def cmd_uplink(args):
     """Show, set or remove the port that connects the switch to the outside.
 
     The other half of what NFVIS did with GE0-0. NFVIS kept that port on a
     separate wan-br and needed a router VM in between; this joins it to the
     front ports' own network, so a device on GE1/x is simply on the network
-    GE0/x is cabled to. For a router in between, leave the jacks it serves
-    in another VLAN - see README, "Your own router".
+    GE0/x is cabled to. For a router in between, see cmd_router.
     """
     require_host_paths("uplink", IFACES)
     bp = backplane_nic()
@@ -1488,16 +1635,22 @@ def cmd_uplink(args):
     ports = uplink_ports()
     now = parse_uplinks(old_main, bp)
 
+    wan = parse_wan(old_main)
+
     if not args.port:
         say("Uplink")
         for lbl, n in ports or [(n, n) for n in now]:
             role = (f"uplink of {BRIDGE}" if n in now else
+                    f"used by {router_name()}" if n in wan else
                     nic_conflict(old_main, n) or "not used")
             print(f"  {lbl:<6} {n:<14} {link_word(n):<9} {role}")
         for n in now:
             if ports and n not in [p for _, p in ports]:
                 print(f"  {n:<21} {link_word(n):<9} uplink of {BRIDGE}")
-        if not now:
+        if wan:
+            print("  the front ports are behind the router VM. To give them "
+                  "a direct uplink instead:\n  encs-switch-vnet router off")
+        elif not now:
             print("  none set - the front ports reach this host's VMs and "
                   "each other, nothing else")
         print(f"\n  {DIM}change it: encs-switch-vnet uplink GE0/0 | GE0/1 | "
@@ -1510,6 +1663,16 @@ def cmd_uplink(args):
     nic, err = pick_uplink(args.port, ports, bp)
     if err:
         sys.exit(f"ERROR: {err}")
+    if nic and wan:
+        sys.exit(f"ERROR: the front ports are behind {router_name()}, which "
+                 f"uses {uplink_label(wan[0])}.\n"
+                 f"       An uplink would put its DHCP server on that "
+                 f"network, and let the ports past its firewall.\n"
+                 f"       No router any more:  encs-switch-vnet router off\n"
+                 f"       Router on that port instead:  encs-switch-vnet "
+                 f"router on --wan {uplink_label(nic)}")
+    if nic:
+        refuse_if_router_live()
     if nic and nic not in now:
         why = nic_conflict(old_main, nic)
         master = f"/sys/class/net/{nic}/master"
@@ -1543,14 +1706,14 @@ def cmd_uplink(args):
               f"separate.")
         warn("do not also cable a GE1/x port to that network - two paths "
              f"make a loop")
+        warn_two_sided()
     if not args.yes:
         print("\n  Nothing written. Re-run with --yes to apply, then:  "
               "ifreload -a")
         return 0
     refuse_if_staged(args)
     dest = backup([IFACES])
-    with open(IFACES, "w") as f:
-        f.write(new_main)
+    write_ifaces(new_main)
     print(f"\n  written to {IFACES}, backup in {dest}")
     if args.reload:
         return reload_network()
@@ -1558,6 +1721,669 @@ def cmd_uplink(args):
     return 0
 
 
+# ================================================================ router VM
+# Two ways to give the front ports a network:
+#
+#   no router   GE1/x - switch - swbr0 - GE0/x - your network
+#   router VM   GE1/x - switch - swbr0 - VM - wanbr0 - GE0/x - network, modem
+#
+# The second is how NFVIS did it. The router hands out addresses on swbr0, so
+# one rule comes before everything else here: a running router and an uplink
+# on swbr0 must never exist together, not for a second. That would put a
+# second DHCP server on somebody's home network. So "on" takes the uplink out
+# before it starts the VM, "off" stops the VM before it puts one back, and
+# each looks at the live state rather than trusting the step before it.
+ROUTER_MARK = "encs-openwrt-router"     # a line of its own in the VM's notes
+ROUTER_TOOL = "/usr/local/sbin/encs-router-vm"
+
+
+def vm_running(vmid):
+    """From the pid file: qm status takes most of a second, and the TUI asks
+    on every refresh."""
+    try:
+        pid = int(read(f"/run/qemu-server/{vmid}.pid").strip())
+    except ValueError:
+        return False
+    return os.path.exists(f"/proc/{pid}")
+
+
+def find_routers():
+    """Every VM with our mark, the one in use first.
+
+    The notes are text that anybody can edit, and a clone gets a copy. So
+    this says which VM to work on, and never that it is safe to go on:
+    that is router_danger, which looks at what is connected.
+    """
+    out = []
+    for conf in sorted(glob.glob(os.path.join(VMCONF, "*.conf"))):
+        head = read(conf).split("\n[", 1)[0]
+        if not re.search(rf"^#{ROUTER_MARK}\s*$", head, re.M):
+            continue
+        vmid = os.path.basename(conf)[:-5]
+        name = re.search(r"^name:\s*(\S+)", head, re.M)
+        out.append({
+            "id": vmid, "name": name.group(1) if name else f"VM {vmid}",
+            "running": vm_running(vmid),
+            "disk": bool(re.search(r"^(scsi|virtio|sata|ide)\d+:", head,
+                                   re.M)),
+            "nets": dict(re.findall(r"^(net\d+):\s*(\S+)", head, re.M))})
+    return sorted(out, key=lambda vm: not vm["running"])
+
+
+def find_router():
+    return (find_routers() or [None])[0]
+
+
+def the_router():
+    """The one router VM to change, or None. Refuses to guess."""
+    vms = find_routers()
+    if len(vms) > 1:
+        sys.exit("ERROR: these VMs all have the line '" + ROUTER_MARK
+                 + "' in their notes:\n       "
+                 + ", ".join(f"{vm['name']} (VM {vm['id']})" for vm in vms)
+                 + "\n       A clone gets a copy of it. Take it out of the "
+                   "notes of all but the router. Nothing changed.")
+    return vms[0] if vms else None
+
+
+def router_name():
+    vm = find_router()
+    return f"{vm['name']} (VM {vm['id']})" if vm else "a router VM"
+
+
+GUEST_PORT = re.compile(r"^(?:tap|veth|fwpr|fwln)(\d+)[ip]\d+$")
+
+
+def guests_on(bridge):
+    """IDs of the running guests connected to a bridge, as the kernel has it."""
+    return sorted({m.group(1) for m in map(GUEST_PORT.match,
+                                           bridge_members(bridge)) if m})
+
+
+def foreign_wan(text):
+    """Is there a bridge called wanbr0 that we did not make?"""
+    return has_bridge(text, WAN_BRIDGE) and not parse_wan(text)
+
+
+def two_sided_guests():
+    """Running VMs in VLAN 1 of the front ports and on another bridge too.
+
+    That is what somebody's own router looks like, and also a plain server
+    with two cards, so it is worth a word and no more.
+    """
+    return [v for v in guests_on(BRIDGE)
+            if any(u.split()[0] == v for u in vm_users().get(None, []))
+            and {br for _, br, _ in parse_vm_nets(read(
+                os.path.join(VMCONF, f"{v}.conf")))} - {BRIDGE}]
+
+
+def warn_two_sided():
+    for v in two_sided_guests():
+        warn(f"VM {v} is on {BRIDGE} and on another bridge. If that is a "
+             f"router, shut it down first, or it hands out addresses on your "
+             f"network")
+
+
+def router_danger():
+    """Why an uplink on swbr0 would put a router's DHCP on somebody's network.
+
+    None when it would not. Whatever still runs on the outside bridge counts
+    as a router, whoever made it and whatever its notes say.
+    """
+    on = guests_on(WAN_BRIDGE)
+    if foreign_wan(read(IFACES)):
+        on = [v for v in on if v in guests_on(BRIDGE)]
+    if on:
+        return (f"VM {', '.join(on)} is running on {WAN_BRIDGE}, as a router "
+                f"does. Shut it down first")
+    for vm in find_routers():
+        if vm["running"] and router_on_front(vm):
+            return (f"{vm['name']} (VM {vm['id']}) is running and hands out "
+                    f"addresses to the front ports. Shut it down first:  "
+                    f"qm shutdown {vm['id']}")
+    return None
+
+
+def live_problem(text, backplane):
+    """What is not as the file says, or must not be. None without a router."""
+    wan, ups = parse_wan(text), parse_uplinks(text, backplane)
+    if wan and ups:
+        return (f"{uplink_label(ups[0])} is a way around the router, and the "
+                f"router's DHCP is on that network")
+    if not wan and (foreign_wan(text) or not (
+            find_routers() or bridge_members(WAN_BRIDGE))):
+        return None
+    if ups and (why := router_danger()):
+        return why
+    return wrong_bridges(ups, wan, backplane) if has_bridge(text) else None
+
+
+def mode_line(text, backplane):
+    wan, ups = parse_wan(text), parse_uplinks(text, backplane)
+    vm = find_router()
+    if wan:
+        state = ("running" if vm["running"] else "NOT RUNNING") if vm else \
+            "MISSING"
+        line = (f"router VM - {router_name()}, {state}, has "
+                f"{uplink_label(wan[0])}")
+    else:
+        line = ("no router - front ports directly on "
+                + (uplink_label(ups[0]) if ups else "no uplink")
+                + (f"  ({vm['name']} is kept, switched off)"
+                   if vm and not vm["running"] else ""))
+    why = live_problem(text, backplane)
+    return line + (f"\n  {RED}PROBLEM: {why}{OFF}" if why else "")
+
+
+def net_opts(line, **change):
+    """A VM's netN value with options set, or removed when None."""
+    opts = [kv.split("=", 1) for kv in line.split(",") if "=" in kv]
+    opts = [[k, val] for k, val in opts if k not in change]
+    opts += [[k, val] for k, val in change.items() if val is not None]
+    return ",".join(f"{k}={val}" for k, val in opts)
+
+
+def router_on_front(vm):
+    """Would this router answer DHCP in VLAN 1 of the front ports?"""
+    opts = dict(kv.split("=", 1) for kv in vm["nets"].get("net0", "").split(",")
+                if "=" in kv)
+    return (opts.get("bridge") == BRIDGE and opts.get("link_down") != "1"
+            and opts.get("tag") in (None, "1"))
+
+
+def refuse_if_router_live():
+    why = router_danger()
+    if why:
+        sys.exit(f"ERROR: an uplink would put a router's DHCP server on your "
+                 f"network.\n       {why}")
+
+
+def run_to_end(cmd):
+    """Exit code. On Ctrl+C the command gets it too, and the time to clean up:
+    subprocess.run would kill it after a quarter of a second."""
+    p, stopped = subprocess.Popen(cmd), False
+    while True:
+        try:
+            rc = p.wait()
+            break
+        except KeyboardInterrupt:
+            stopped = True
+    if stopped:
+        raise KeyboardInterrupt
+    return rc
+
+
+def stop_vm(vmid):
+    """Shut it down and make sure. True only when it is really off."""
+    qm("shutdown", vmid, "--timeout", "45", "--forceStop", "1")
+    rc, out = run(["qm", "status", vmid])
+    return rc == 0 and "stopped" in out and not vm_running(vmid)
+
+
+def qm(*cmd):
+    """(rc, what it said), errors included."""
+    try:
+        p = subprocess.run(["qm", *cmd], capture_output=True, text=True)
+        return p.returncode, (p.stderr or p.stdout).strip()
+    except OSError as e:
+        return 1, str(e)
+
+
+def qm_set(vmid, *opts):
+    rc, out = qm("set", vmid, *opts)
+    if rc != 0:
+        sys.exit(f"ERROR: could not change VM {vmid}: {out}")
+
+
+def set_network(old, new, backplane):
+    """Write the file, load it, and check what the kernel made of it.
+
+    Goes by which bridge each NIC is really in. Returns None, or what went
+    wrong and whether the old settings are back.
+    """
+    if read(IFACES) != old:
+        return (f"{IFACES} was changed by something else in the meantime, so "
+                f"it was left alone. Run this again")
+    ups, wan = parse_uplinks(new, backplane), parse_wan(new)
+    if ups and (why := router_danger()):
+        return f"{why}. The network is as it was"
+    dest = backup([IFACES])
+    write_ifaces(new)
+    print(f"  written to {IFACES}, backup in {dest}")
+    reload_network()
+    why = wrong_bridges(ups, wan, backplane)
+    if not why:
+        return None
+    warn(f"{why} - putting the old network settings back")
+    try:
+        write_ifaces(old)
+    except SystemExit as e:
+        return f"{why}. Putting the old settings back failed too: {e.code}"
+    reload_network()
+    again = wrong_bridges(parse_uplinks(old, backplane), parse_wan(old),
+                          backplane)
+    return (why + ". " + (
+        f"Putting the old settings back did not work either: {again}. Look "
+        f"at 'ifreload -a'" if again else "The network is as it was"))
+
+
+def wrong_bridges(ups, wan, backplane):
+    """Compares the live bridges with what they should hold. None if right."""
+    for bridge, want in ((BRIDGE, [backplane, *ups]), (WAN_BRIDGE, wan)):
+        have = bridge_members(bridge)
+        for n in want:
+            if n not in have:
+                return f"{uplink_label(n)} is not in {bridge}"
+        for n in have:
+            # Only what has a cable. Guests and tunnels are somebody's choice.
+            if n not in want and is_card(n):
+                return f"{uplink_label(n)} is still in {bridge}"
+    return None
+
+
+def hexmac(m):
+    return re.sub(r"[^0-9a-f]", "", (m or "").lower())
+
+
+def home_network():
+    """The network this host is managed from, like 192.168.1.0/24, or None."""
+    _, out = run(["ip", "-4", "-o", "addr", "show", mgmt_bridge() or "-"])
+    m = re.search(r"inet (\S+)", out)
+    try:
+        return str(ipaddress.ip_interface(m.group(1)).network) if m else None
+    except ValueError:
+        return None
+
+
+def home_macs():
+    """{MAC: what it is} of things on the network this host is managed from."""
+    out, br = {}, mgmt_bridge()
+    if not br:
+        return out
+    out[hexmac(read(f"/sys/class/net/{br}/address"))] = "this host's MGMT port"
+    _, route = run(["ip", "-4", "route", "show", "default"])
+    m = re.search(r"via (\S+)", route)
+    if m:
+        _, neigh = run(["ip", "neigh", "show", m.group(1)])
+        m2 = re.search(r"lladdr (\S+)", neigh)
+        if m2:
+            out[hexmac(m2.group(1))] = f"your router, {m.group(1)}"
+    out.pop("", None)
+    return out
+
+
+def cabled_home(sw, ports=None):
+    """[(port, vlan, what)] for front ports that lead to the home network."""
+    home = home_macs()
+    return sorted({(r["interfaceName"], r["VLANID"],
+                    home[hexmac(r["MACAddress"])])
+                   for r in sw.macs()
+                   if r["interfaceName"].startswith(("gi", "LAG"))
+                   and hexmac(r["MACAddress"]) in home
+                   and (ports is None or r["interfaceName"] in ports)})
+
+
+def cable_behind_router(sw, ports):
+    """Why these ports must not move to VLAN 1, or None."""
+    if not parse_wan(read(IFACES)):
+        return None
+    for n, _, what in cabled_home(sw, ports):
+        return (f"{t.panel_label(n)} leads to {what}. In VLAN 1 the router VM "
+                f"would hand out addresses there - unplug that cable first")
+    return None
+
+
+def front_port_state():
+    """(ports in VLAN 1, other front ports, [(port, what)] cabled home).
+
+    Cabled home counts only in VLAN 1. In a VLAN of its own, such a cable is
+    an ordinary way to give a VM your network.
+    """
+    sw = t.Switch()
+    sw.login()
+    try:
+        st = switch_state(sw)
+        cabled = [(n, what) for n, vid, what in cabled_home(sw) if vid == "1"]
+    finally:
+        sw.logout()
+    gi = {n: access_vlan_of(row) for n, row in sorted(st["ifvlans"].items())
+          if n.startswith("gi")}
+    return ([n for n, vid in gi.items() if vid == "1"],
+            [n for n, vid in gi.items() if vid != "1"], cabled)
+
+
+def blink_ports():
+    """Take the links in VLAN 1 down and up again.
+
+    A device keeps its address until the link drops, and the one it has is
+    from the other network now. Not saved, so the worst an interruption can
+    leave behind is a port that the next power-on turns back on.
+    """
+    try:
+        sw = t.Switch()
+        sw.login()
+        st = switch_state(sw)
+        down = []
+        try:
+            for n, row in sorted(st["ifvlans"].items()):
+                p = st["ports"].get(n, {})
+                if (n.startswith("gi") and access_vlan_of(row) == "1"
+                        and p.get("adminState") == "1"
+                        and p.get("linkState") == "1"):
+                    down.append(n)
+                    sw.set_port_admin(n, False)
+            if down:
+                time.sleep(3)
+        finally:
+            for n in down:
+                for _ in range(3):
+                    try:
+                        sw.set_port_admin(n, True)
+                        break
+                    except t.SwitchError as e:
+                        err = e
+                        time.sleep(1)
+                else:
+                    warn(f"{t.panel_label(n)} is still off ({err}) - turn it "
+                         f"on in encs-switch-tui")
+        sw.logout()
+        if down:
+            print(f"  {', '.join(t.panel_label(n) for n in down)}: link "
+                  f"restarted, so that what is plugged in asks for a new "
+                  f"address")
+    except t.SwitchError as e:
+        warn(f"could not restart the front port links ({e}) - unplug devices "
+             f"and plug them in again to get a new address")
+
+
+def router_outside_address(vmid, wait):
+    """The router's own address on the GE0/x side, once its agent answers."""
+    mac = ((find_router() or {}).get("nets", {}).get("net1", "")
+           .split(",")[0].split("=")[-1])
+    end = time.time() + wait
+    while True:
+        rc, out = run(["timeout", "5", "qm", "guest", "cmd", vmid,
+                       "network-get-interfaces"])
+        if rc == 0:
+            try:
+                for i in json.loads(out):
+                    if hexmac(i.get("hardware-address")) != hexmac(mac):
+                        continue
+                    for a in i.get("ip-addresses", []):
+                        if a.get("ip-address-type") == "ipv4":
+                            return a["ip-address"]
+            except (ValueError, TypeError, AttributeError):
+                pass
+        if time.time() > end:
+            return None
+        time.sleep(3)
+
+
+@one_at_a_time
+def cmd_router(args):
+    """Put a router VM between the front ports and GE0/x, or take it out."""
+    require_host_paths("router", IFACES, VMCONF)
+    act = args.action or "status"
+    if act == "status":
+        say("Router VM")
+        text, bp = read(IFACES), backplane_nic()
+        vm = find_router()
+        print(f"  mode    : {mode_line(text, bp)}")
+        if vm and vm["running"] and parse_wan(text):
+            print(f"  outside : "
+                  f"{router_outside_address(vm['id'], 0) or 'unknown yet'}")
+        print(f"\n  {DIM}switch over: encs-switch-vnet router on | off"
+              + ("   delete the VM: router delete" if vm else "") + OFF)
+        return 0
+    return {"on": router_on, "off": router_off,
+            "delete": router_delete}[act](args)
+
+
+def router_on(args):
+    bp, text = backplane_nic(), read(IFACES)
+    if not has_bridge(text) or not iface_exists(BRIDGE):
+        sys.exit(f"ERROR: there is no {BRIDGE} yet - create it first: "
+                 f"encs-switch-vnet init")
+    ports, ups, wan = uplink_ports(), parse_uplinks(text, bp), parse_wan(text)
+    nic, err = (pick_uplink(args.wan or "GE0/0", ports, bp)
+                if args.wan or not wan + ups else ((wan + ups)[0], None))
+    if nic and not iface_exists(nic):
+        sys.exit(f"ERROR: {nic}, which the router had, does not exist on this "
+                 f"host any more. Say which port it gets: --wan GE0/0")
+    if err or not nic:
+        sys.exit(f"ERROR: {err or 'the router needs GE0/0 or GE0/1'}")
+    why = nic_conflict(text, nic)
+    master = f"/sys/class/net/{nic}/master"
+    if not why and os.path.exists(master):
+        owner = os.path.basename(os.path.realpath(master))
+        if owner not in (BRIDGE, WAN_BRIDGE):
+            why = f"{owner} already uses it"
+    if why:
+        sys.exit(f"ERROR: the router cannot have {uplink_name(nic)}: {why}")
+
+    if not wan and has_bridge(text, WAN_BRIDGE):
+        sys.exit(f"ERROR: {IFACES} has a {WAN_BRIDGE} that this tool did not "
+                 f"make. Rename it, or set ENCS_WAN_BRIDGE to another name.")
+
+    vm = the_router()
+    make = ["--isolate"] if args.isolate else []
+    for opt, val in (("--lan", args.lan), ("--manage-from", args.manage_from)):
+        make += [opt, val] if val else []
+    if vm and make:
+        sys.exit(f"ERROR: {router_name()} exists already, and "
+                 f"{' '.join(make)} is for a new one. Change it on the "
+                 f"router itself, or: encs-switch-vnet router delete")
+    if vm and not {"net0", "net1"} <= set(vm["nets"]):
+        sys.exit(f"ERROR: {router_name()} needs two network cards, net0 for "
+                 f"the front ports and net1 for the outside")
+    if vm and not vm["disk"]:
+        sys.exit(f"ERROR: {router_name()} has no disk. Delete it and make a "
+                 f"new one: encs-switch-vnet router delete")
+    if not vm and guests_on(WAN_BRIDGE):
+        sys.exit(f"ERROR: VM {', '.join(guests_on(WAN_BRIDGE))} is running on "
+                 f"{WAN_BRIDGE} already, as a router does.\n       If it is "
+                 f"the one this tool made, put the line '{ROUTER_MARK}' back "
+                 f"in its notes.")
+    if not vm and not os.path.exists(ROUTER_TOOL):
+        sys.exit(f"ERROR: {ROUTER_TOOL} is not installed - re-run install.sh "
+                 f"from the host bundle")
+    if vm and vm["running"] and wan == [nic] and not ups \
+            and not wrong_bridges([], [nic], bp) and router_on_front(vm):
+        print(f"  nothing to do - {mode_line(text, bp)}")
+        return 0
+
+    try:
+        inside, others, cabled = front_port_state()
+    except t.SwitchError as e:
+        sys.exit(f"ERROR: the switch does not answer, so this cannot check "
+                 f"what is on the front ports: {e}")
+    if cabled:
+        for n, what in cabled:
+            warn(f"{t.panel_label(n)} leads to {what}")
+        sys.exit("ERROR: a front port is cabled to your own network. The "
+                 "router would hand out addresses there.\n       Unplug that "
+                 "cable first. Nothing changed.")
+
+    new = compose(text, bp, parse_vnets(text), [], [nic])[0]
+    label = uplink_label(nic)
+    say("Switching to: router VM")
+    print(f"    GE1/x - switch - {vm['name'] if vm else 'new router VM'} - "
+          f"{label} - your network or modem\n")
+    print(f"  router     {router_name() if vm else 'a new VM, OpenWrt'}")
+    if not vm:
+        print(f"  its address {args.lan or '10.54.0.1/24'}, and it hands out "
+              f"addresses in that range")
+        print(f"  web page   also from "
+              f"{args.manage_from or 'nowhere but behind it'}")
+    print(f"  behind it  {', '.join(map(t.panel_label, inside)) or 'nothing'}")
+    if others:
+        print(f"  not        {', '.join(map(t.panel_label, others))} - in a "
+              f"VLAN of their own, left alone")
+    mates = [u for u in vm_users().get(None, [])
+             if not vm or u.split()[0] != vm["id"]]
+    if mates:
+        print(f"  also       {', '.join(mates)} move behind it, being on "
+              f"{BRIDGE} without a tag")
+    print(f"  outside    {label}, {link_word(nic)}. Nothing else uses it.")
+    print("\n  Devices on those ports lose their connection for a moment and "
+          "get a new address.")
+    warn("from now on, never cable a GE1/x port to your own network: the "
+         "router would hand out addresses there")
+    if not args.yes:
+        print("\n  Nothing changed. Re-run with --yes to do it.")
+        return 0
+    refuse_if_staged(args)
+
+    if not vm:
+        # Before anything else: this downloads, and it can fail. The VM it
+        # makes is off, and has both its cables unplugged.
+        say("Making the router VM")
+        if run_to_end([ROUTER_TOOL, "create", "--yes", *make]):
+            sys.exit("ERROR: no router VM was made. The network is as it was.")
+        vm = the_router()
+        if not vm:
+            sys.exit("ERROR: the new VM cannot be found. The network is as "
+                     "it was.")
+        # That took a while. The GUI may have changed something since.
+        refuse_if_staged(args)
+
+    with no_interrupt():
+        if vm["running"]:
+            say(f"Stopping {vm['name']}")
+            if not stop_vm(vm["id"]):
+                sys.exit(f"ERROR: {router_name()} did not stop. The network "
+                         f"is as it was.")
+        say(f"Giving {label} to the router")
+        why = set_network(text, new, bp) if (
+            new != text or wrong_bridges([], [nic], bp)) else None
+        if why:
+            sys.exit(f"ERROR: {why}.\n       The router is off.")
+
+        say(f"Starting {vm['name']}")
+        qm_set(vm["id"],
+               "--net0", net_opts(vm["nets"]["net0"], bridge=BRIDGE, tag="1",
+                                  link_down=None),
+               "--net1", net_opts(vm["nets"]["net1"], bridge=WAN_BRIDGE,
+                                  tag=None, link_down=None),
+               "--onboot", "1")
+        cmd_startup(argparse.Namespace(quiet=True, fix=True, delay=90))
+        rc, out = qm("start", vm["id"])
+    if rc != 0:
+        sys.exit(f"ERROR: the router did not start: {out}\n       The "
+                 f"front ports have no internet until it does. To go back: "
+                 f"encs-switch-vnet router off")
+    print("  started, waiting for it to come up (up to a minute and a half, "
+          "Ctrl+C skips the wait)")
+    try:
+        addr = router_outside_address(vm["id"], 90)
+    except KeyboardInterrupt:
+        addr = None
+    blink_ports()
+    print(f"\n  {GREEN}Done.{OFF} The front ports are behind {vm['name']}."
+          + (f" Its address on {label}: {addr}" if addr else
+             f"\n  It has not reported an address on {label} yet. Look with:  "
+             f"encs-switch-vnet router"))
+    print(f"  {DIM}back to no router: encs-switch-vnet router off{OFF}")
+    return 0
+
+
+def router_off(args):
+    bp, text = backplane_nic(), read(IFACES)
+    wan, ups, vm = parse_wan(text), parse_uplinks(text, bp), the_router()
+    want = [] if args.no_uplink else (wan[:1] or ups)
+    nic = want[0] if want else None
+    # Goes by the live bridges too: one that was interrupted has the new file
+    # already, and still needs the rest.
+    if not has_bridge(text) or (
+            not wan and not router_danger() and ups == want
+            and not wrong_bridges(want, [], bp)):
+        print(f"  nothing to do - {mode_line(text, bp)}")
+        return 0
+    if nic and not iface_exists(nic):
+        sys.exit(f"ERROR: {nic}, which the router had, does not exist on this "
+                 f"host any more. Use: encs-switch-vnet router off "
+                 f"--no-uplink\n       and then: encs-switch-vnet uplink "
+                 f"GE0/0")
+    others = [i for i in guests_on(WAN_BRIDGE) if not vm or i != vm["id"]]
+    if others:
+        sys.exit(f"ERROR: VM {', '.join(others)} is running on {WAN_BRIDGE}, "
+                 f"as a router does, and is not one this tool knows.\n"
+                 f"       Shut it down first. If it is the router this tool "
+                 f"made, its notes lost the line '{ROUTER_MARK}'.\n"
+                 f"       Nothing changed.")
+    if foreign_wan(text):
+        sys.exit(f"ERROR: {IFACES} has a {WAN_BRIDGE} that this tool did not "
+                 f"make. Nothing changed.")
+    new = compose(text, bp, parse_vnets(text), want, [])[0]
+
+    say("Switching to: no router")
+    if nic:
+        print(f"    GE1/x - switch - {uplink_label(nic)} - your network\n")
+        print(f"  The front ports join the network cabled to "
+              f"{uplink_label(nic)}, and get their addresses there.")
+        warn(f"if {uplink_label(nic)} goes straight to a modem, that puts "
+             f"them on the internet with no firewall.\n    In that case use: "
+             f"encs-switch-vnet router off --no-uplink")
+        warn("do not also cable a GE1/x port to that network - two paths "
+             "make a loop")
+        warn_two_sided()
+    else:
+        print("    GE1/x - switch, and no way out\n")
+        print("  The front ports reach each other and this host's VMs only.")
+    if vm:
+        print(f"  {router_name()} is stopped and kept, with its settings, "
+              f"for the next time.")
+    if not args.yes:
+        print("\n  Nothing changed. Re-run with --yes to do it.")
+        return 0
+    refuse_if_staged(args)
+
+    with no_interrupt():
+        if vm:
+            say(f"Stopping {vm['name']}")
+            if vm["running"] and not stop_vm(vm["id"]):
+                sys.exit(f"ERROR: {router_name()} did not stop, so nothing "
+                         f"else was changed: it would hand out addresses on "
+                         f"your network.")
+            # With its cables unplugged it stays harmless even if somebody
+            # starts it by hand later.
+            qm_set(vm["id"], "--onboot", "0", *(
+                x for n in ("net0", "net1") if n in vm["nets"]
+                for x in (f"--{n}", net_opts(vm["nets"][n], link_down="1"))))
+        say(f"Joining the front ports to {uplink_label(nic)}" if nic
+            else "Taking the uplink out")
+        why = set_network(text, new, bp)
+    if why:
+        sys.exit(f"ERROR: {why}.\n       The router is off, so the front "
+                 f"ports have no internet.\n       Turn it back on with: "
+                 f"encs-switch-vnet router on")
+    cmd_startup(argparse.Namespace(quiet=True, fix=True, delay=90))
+    blink_ports()
+    print(f"\n  {GREEN}Done.{OFF} No router: "
+          + (f"the front ports are on {uplink_label(nic)}'s network." if nic
+             else "the front ports have no uplink."))
+    return 0
+
+
+def router_delete(args):
+    vm = the_router()
+    if not vm:
+        print("  there is no router VM to delete")
+        return 0
+    if parse_wan(read(IFACES)) or vm["running"]:
+        sys.exit(f"ERROR: {router_name()} is in use. Turn it off first: "
+                 f"encs-switch-vnet router off")
+    if not os.path.exists(ROUTER_TOOL):
+        sys.exit(f"ERROR: {ROUTER_TOOL} is not installed - re-run install.sh "
+                 f"from the host bundle")
+    say(f"Deleting {router_name()}, with its disk and all its settings")
+    if not args.yes:
+        print("  Nothing changed. Re-run with --yes to do it.")
+        return 0
+    return run_to_end([ROUTER_TOOL, "remove", "--yes", "--id", vm["id"]])
+
+
+@one_at_a_time
 def cmd_teardown(args):
     """Give the backplane NIC back and put the management VLAN on it.
 
@@ -1569,6 +2395,9 @@ def cmd_teardown(args):
     """
     require_host_paths("teardown", IFACES)
     old_main = read(IFACES)
+    if parse_wan(old_main):
+        sys.exit(f"ERROR: the front ports are behind {router_name()}. Turn "
+                 f"that off first: encs-switch-vnet router off")
     named = parse_vnets(old_main)
     uplinks = parse_uplinks(old_main, backplane_nic(strict=False))
     if (not has_bridge(old_main) and not named
@@ -1585,7 +2414,10 @@ def cmd_teardown(args):
     if attached and not args.force:
         sys.exit(f"ERROR: these VMs are on {BRIDGE}: {', '.join(attached)}\n"
                  f"       They lose their network when the bridge goes. Move "
-                 f"them first, or pass --force.")
+                 f"them first, or pass --force."
+                 + (f"\n       {router_name()} is the router VM: "
+                    f"encs-switch-vnet router delete" if find_router()
+                    else ""))
 
     say(f"Removing {BRIDGE}, putting {MGMT_IF} back on the backplane NIC")
     new_main, found = remove_block(old_main)
@@ -1635,8 +2467,7 @@ def cmd_teardown(args):
     refuse_if_staged(args)
 
     dest = backup([IFACES])
-    with open(IFACES, "w") as f:
-        f.write(new_main)
+    write_ifaces(new_main)
     print(f"\n  {BRIDGE} removed from {IFACES}")
     print(f"  backup in {dest}")
     print("\n  next:  ifreload -a")
@@ -1792,6 +2623,10 @@ def cmd_add(args):
             warn(f"{t.panel_label(p)} is leaving VLAN {was}"
                  + (f", which {', '.join(users_there)} still use"
                     if users_there else ""))
+        elif was == "1" and parse_wan(read(IFACES)):
+            warn(f"{t.panel_label(p)} is no longer behind {router_name()}: "
+                 f"VLAN {vid} has no internet unless something in it "
+                 f"provides it")
 
     say(f"VLAN {vid} -> {', '.join(t.panel_label(p) for p in ports)}")
     sw.vlan(vid, True, args.name)
@@ -1840,21 +2675,21 @@ def cmd_add(args):
             warn(f"'{args.named_bridge}' is longer than the 15-char kernel "
                  f"interface name limit - not created.")
         else:
-            main = read(IFACES)
-            vnets = parse_vnets(main)
-            # One bridge per VLAN and one VLAN per bridge: re-running with a
-            # new name replaces the old entry rather than stacking a second
-            # bridge on the same swbr0.<vid> device.
-            vnets = [(n, v) for n, v in vnets
-                     if v != vid and n != args.named_bridge]
-            vnets.append((args.named_bridge, vid))
-            bp = backplane_nic()
-            new_main, _, _ = compose(main, bp,
-                                     sorted(vnets, key=lambda x: int(x[1])),
-                                     current_uplinks(main, bp))
-            backup([IFACES])
-            with open(IFACES, "w") as f:
-                f.write(new_main)
+            with network_lock():
+                main = read(IFACES)
+                vnets = parse_vnets(main)
+                # One bridge per VLAN and one VLAN per bridge: re-running with a
+                # new name replaces the old entry rather than stacking a second
+                # bridge on the same swbr0.<vid> device.
+                vnets = [(n, v) for n, v in vnets
+                         if v != vid and n != args.named_bridge]
+                vnets.append((args.named_bridge, vid))
+                bp = backplane_nic()
+                new_main, _, _ = compose(main, bp,
+                                         sorted(vnets, key=lambda x: int(x[1])),
+                                         current_uplinks(main, bp))
+                backup([IFACES])
+                write_ifaces(new_main)
             print(f"  {args.named_bridge} added to {IFACES} - "
                   f"run 'ifreload -a'")
             args.attach_bridge = args.named_bridge
@@ -1900,6 +2735,10 @@ def cmd_remove(args):
     else:
         ports = [n for n, row in sorted(st["ifvlans"].items())
                  if n.startswith("gi") and access_vlan_of(row) == vid]
+    # Before anything --force can skip: unplugging the cable is the way out.
+    why = ports and cable_behind_router(sw, ports)
+    if why:
+        sys.exit(f"ERROR: {why}. Nothing changed.")
     if not ports:
         print(f"  no front port is in VLAN {vid}")
     users = vm_users().get(vid if vid != "1" else None, [])
@@ -1970,6 +2809,31 @@ def main():
                    help="write even if the Proxmox GUI has staged network "
                         "changes (they would overwrite this)")
     s.set_defaults(fn=cmd_uplink)
+
+    s = sub.add_parser("router",
+                       help="put a router VM between the front ports and "
+                            "GE0/x, or take it out")
+    s.add_argument("action", nargs="?",
+                   choices=("status", "on", "off", "delete"),
+                   help="default: status")
+    s.add_argument("--wan", metavar="PORT",
+                   help="on: the port the router gets, GE0/0 or GE0/1 "
+                        "(default: the current uplink)")
+    s.add_argument("--lan", metavar="ADDRESS",
+                   help="on, new VM: its address behind it "
+                        "(default 10.54.0.1/24)")
+    s.add_argument("--manage-from", metavar="CIDR",
+                   help="on, new VM: also allow its web page and SSH from "
+                        "there, e.g. 192.168.1.0/24")
+    s.add_argument("--isolate", action="store_true",
+                   help="on, new VM: devices behind it reach the internet "
+                        "but not your network")
+    s.add_argument("--no-uplink", action="store_true",
+                   help="off: leave the front ports without a way out")
+    s.add_argument("--yes", action="store_true", help="do it")
+    s.add_argument("--force", action="store_true",
+                   help="even if the Proxmox GUI has staged network changes")
+    s.set_defaults(fn=cmd_router)
 
     s = sub.add_parser("teardown",
                        help=f"remove {BRIDGE} and put {MGMT_IF} back")

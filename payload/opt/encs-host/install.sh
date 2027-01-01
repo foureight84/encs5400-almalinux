@@ -110,7 +110,7 @@ fi   # SKIP_NET
 # --- tools -----------------------------------------------------------------
 say "Installing switch tools"
 HERE="$(cd "$(dirname "$0")" && pwd)"
-for t in encs-switch-api encs-switch-tui encs-switch-vnet; do
+for t in encs-switch-api encs-switch-tui encs-switch-vnet encs-router-vm; do
     if [ -f "$HERE/$t" ]; then
         install -m 0755 "$HERE/$t" /usr/local/sbin/
         echo "  /usr/local/sbin/$t"

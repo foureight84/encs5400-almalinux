@@ -150,7 +150,7 @@ class FakeHost:
             "iface_exists": lambda n: n in ("nic0", "nic3", "nic4", "nic5"),
             "bridge_members": lambda n: [],
             "mgmt_bridge": lambda: "vmbr0",
-            "vm_users": lambda bridge=None: {}}
+            "vm_users": lambda bridge=None: {}, "VMCONF": self.d.name}
         self.real = {k: getattr(v, k) for k in fakes}
         for k, f in fakes.items():
             setattr(v, k, f)
@@ -437,6 +437,565 @@ def test_uplink_refusals():
     check(v.nic_conflict(PVE + "\niface nic0.20 inet manual\n", "nic0"),
           "a port with a VLAN on it")
     check(v.nic_conflict(PVE, "nic0") is None, "a free port is accepted")
+
+
+class RouterWorld(FakeHost):
+    """FakeHost plus VMs and live bridges, for switching between modes.
+
+    The live bridges follow the file only when it is reloaded, as on a real
+    host. After every command the one rule that matters is checked, from what
+    runs and how it is connected and not with the code under test: a running
+    router never shares the front ports' bridge with an uplink.
+    """
+    NET = ("net0: virtio=bc:24:11:00:00:01,bridge=swbr0,tag=1{0}\n"
+           "net1: virtio=bc:24:11:00:00:02,bridge=wanbr0{0}\n"
+           "scsi0: local-lvm:vm-910-disk-0\n")
+
+    def __init__(self, uplink="GE0/0", vm=True):
+        super().__init__(PVE)
+        self.uplink, self.vm = uplink, vm
+
+    def __enter__(self):
+        super().__enter__()
+        self.up, self.live, self.log, self.broken = set(), {}, [], []
+        self.cabled, self.fail, self.at = [], set(), {}
+        self.vmconf = os.path.join(self.d.name, "vms")
+        os.mkdir(self.vmconf)
+        fakes = {
+            "VMCONF": self.vmconf, "ROUTER_TOOL": "/bin/sh",
+            "LOCK": os.path.join(self.d.name, "lock"),
+            "iface_exists": lambda n: n in ("nic0", "nic3", "nic4", "nic5",
+                                            "swbr0"),
+            "bridge_members": self.members,
+            "vm_running": lambda i: i in self.up,
+            "is_card": lambda n: n.startswith("nic"),
+            "qm": self.qm, "run": self.run, "reload_network": self.reload,
+            "front_port_state": self.ports, "has_link": lambda n: True,
+            "blink_ports": lambda: self.log.append("blink"),
+            "cmd_startup": lambda a: self.log.append("order"),
+            "router_outside_address": self.address}
+        for k, f in fakes.items():
+            self.real.setdefault(k, getattr(v, k))
+            setattr(v, k, f)
+        self.real["run_to_end"] = v.run_to_end
+        v.run_to_end = lambda cmd: self.builder(cmd).returncode
+        if self.vm:
+            self.conf("910")
+        self.go(v.cmd_init)
+        if self.uplink:
+            self.go(v.cmd_uplink, port=self.uplink)
+        self.reload()
+        self.log.clear()
+        return self
+
+    def __exit__(self, *a):
+        super().__exit__(*a)
+
+    def step(self, name):
+        """One thing done. self.at runs something at that very moment."""
+        self.log.append(name)
+        if name in self.at:
+            self.at.pop(name)()
+
+    def conf(self, vmid, notes="encs-openwrt-router\nMade by", name=None,
+             off=True, nets=True):
+        with open(os.path.join(self.vmconf, f"{vmid}.conf"), "w") as f:
+            f.write("".join(f"#{x}\n" for x in notes.split("\n") if x)
+                    + f"name: {name or 'ENCS-OpenWRT'}\nonboot: 0\n"
+                    + (self.NET.format(",link_down=1" if off else "")
+                       if nets else ""))
+
+    def builder(self, cmd, **kw):
+        self.step("build " + " ".join(cmd[1:]))
+        if "build" not in self.fail:
+            self.conf("910")
+        return type("R", (), {"returncode": 1 if "build" in self.fail else 0})
+
+    def members(self, br):
+        out = list(self.live.get(br, []))
+        if out:
+            for i in sorted(self.up):
+                out += [f"tap{i}i{n}" for n, b in re.findall(
+                    r"^net(\d): .*bridge=(\w+)", self.vmtext(i), re.M)
+                    if b == br]
+        return out
+
+    def rule(self, when):
+        for i in self.up:
+            m = re.search(r"^net0: (.*)$", self.vmtext(i), re.M)
+            if (m and "bridge=swbr0" in m.group(1)
+                    and "link_down" not in m.group(1)
+                    and {"nic0", "nic3"} & set(self.live.get("swbr0", []))):
+                self.broken.append(f"{i} at {when}")
+
+    def reload(self):
+        self.step("reload")
+        if "reload" in self.fail:
+            self.fail.discard("reload")     # the way back works
+            return 1
+        if "reload for good" in self.fail:
+            return 1
+        self.live = {}
+        for br in ("swbr0", "wanbr0"):
+            m = re.search(rf"^iface {br} .*?bridge-ports ([^\n]*)",
+                          self.text(), re.M | re.S)
+            if m:
+                self.live[br] = m.group(1).split()
+        self.rule("reload")
+        return 0
+
+    def run(self, cmd):
+        if cmd[:2] == ["qm", "status"]:
+            return 0, "status: " + ("running" if cmd[2] in self.up
+                                    else "stopped")
+        return 1, ""
+
+    def qm(self, *cmd):
+        self.step(cmd[0])
+        what, vmid = cmd[:2]
+        if what in self.fail:
+            return 1, "it broke"
+        if what == "start":
+            if "wanbr0" not in self.live:
+                return 1, "bridge 'wanbr0' does not exist"
+            self.up.add(vmid)
+        elif what == "shutdown":
+            self.up.discard(vmid)
+        elif what == "set":
+            text = self.vmtext(vmid)
+            for k, val in zip(cmd[2::2], cmd[3::2]):
+                text = re.sub(rf"^{k[2:]}: .*$", f"{k[2:]}: {val}", text,
+                              flags=re.M)
+            with open(os.path.join(self.vmconf, f"{vmid}.conf"), "w") as f:
+                f.write(text)
+        self.rule(" ".join(cmd))
+        return 0, ""
+
+    def address(self, vmid, wait):
+        self.step("wait")
+        return "192.0.2.7"
+
+    def vmtext(self, vmid="910"):
+        return v.read(os.path.join(self.vmconf, f"{vmid}.conf"))
+
+    def ports(self):
+        if "switch" in self.fail:
+            raise v.t.SwitchError("no answer")
+        return ["gi0", "gi1"], ["gi2"], self.cabled
+
+    def router(self, action, **kw):
+        a = dict(action=action, wan=None, lan=None, manage_from=None,
+                 isolate=False, no_uplink=False)
+        a.update(kw)
+        return self.go(v.cmd_router, **a)
+
+
+DIRECT = {"swbr0": ["nic5", "nic0"]}
+ROUTED = {"swbr0": ["nic5"], "wanbr0": ["nic0"]}
+
+
+def quiet_exit(fn):
+    try:
+        fn()
+        return ""
+    except SystemExit as e:
+        return str(e.code)
+
+
+def stop_here():
+    raise KeyboardInterrupt
+
+
+def test_router_mode():
+    print("\n== router VM: on, off and delete")
+    with RouterWorld() as h:
+        before = h.text()
+        out = h.router("on", yes=False)
+        check(h.text() == before and h.log == [] and "Nothing changed" in out,
+              "a preview touches nothing")
+        check("GE1/2" in out, "and names the ports that stay outside it")
+        h.router("on")
+        check(h.live == ROUTED,
+              "on: GE0/0 is on a bridge of its own, off the front ports'")
+        check(h.up == {"910"} and "link_down" not in h.vmtext()
+              and "onboot: 1" in h.vmtext(),
+              "the router runs, is plugged in, and starts with the host")
+        check(h.log == ["reload", "set", "order", "start", "wait", "blink"],
+              "the uplink goes before the router starts")
+        check(stanzas(h.text(), "nic0") == 1 == stanzas(h.text(), "wanbr0"),
+              "one definition of each interface")
+        check("disable_ipv6" in h.text(),
+              "the host takes no IPv6 address on the outside")
+        h.log.clear()
+        check("nothing to do" in h.router("on") and h.log == [],
+              "on again does nothing")
+
+        # The other commands must neither undo it nor get around it.
+        h.go(v.cmd_init)
+        check(v.parse_wan(h.text()) == ["nic0"], "init keeps the mode")
+        for port in ("GE0/0", "GE0/1"):
+            check_exits(lambda: h.go(v.cmd_uplink, port=port), "router off",
+                        f"uplink {port} is refused while the router is on")
+        check_exits(lambda: h.go(v.cmd_teardown), "router off",
+                    "so is teardown")
+        check_exits(lambda: h.router("delete"), "in use", "and delete")
+
+        # Proxmox's GUI drops the markers and keeps the stanzas.
+        h.write("\n".join(x for x in h.text().splitlines()
+                          if not x.startswith("# ")) + "\n")
+        check(v.BEGIN not in h.text() and v.parse_wan(h.text()) == ["nic0"],
+              "the mode is still known after the GUI rewrote the file")
+        h.go(v.cmd_init)
+        check(stanzas(h.text(), "wanbr0") == 1 == stanzas(h.text(), "nic0"),
+              "and init does not define anything twice")
+
+        h.log.clear()
+        h.router("off")
+        check(h.live == DIRECT and not h.up, "off: GE0/0 is the uplink again")
+        check(h.log == ["shutdown", "set", "reload", "order", "blink"],
+              "the router stops before the uplink comes back")
+        check(h.vmtext().count("link_down=1") == 2
+              and "onboot: 0" in h.vmtext(),
+              "it is kept, unplugged, and does not start with the host")
+        check("bc:24:11:00:00:01" in h.vmtext()
+              and "bc:24:11:00:00:02" in h.vmtext(),
+              "its cards keep their addresses")
+        h.log.clear()
+        check("nothing to do" in h.router("off") and h.log == [],
+              "off again does nothing")
+        h.router("on", wan="GE0/1")
+        check(h.live["wanbr0"] == ["nic3"] and "nic0" not in h.live["swbr0"],
+              "on with the other port")
+        h.router("on", wan="GE0/0")
+        check(h.live == ROUTED and h.up, "and moved from one port to the other")
+        h.router("off", no_uplink=True)
+        check(h.live == {"swbr0": ["nic5"]}, "off without an uplink")
+        h.log.clear()
+        h.router("delete")
+        check(h.log == ["build remove --yes --id 910"], "delete")
+        check(h.broken == [], "the two were never on together")
+
+    with RouterWorld(uplink=None, vm=False) as h:
+        h.router("on", lan="10.9.0.1/24", manage_from="192.168.1.0/24")
+        check(h.log[0] == "build create --yes --lan 10.9.0.1/24 "
+                          "--manage-from 192.168.1.0/24" and h.up,
+              "the first time it makes the VM, before it touches the network")
+        check("exists already" in quiet_exit(
+            lambda: h.router("on", lan="10.8.0.1/24")),
+              "an address for a VM that exists is not ignored")
+
+
+def test_router_mode_failures():
+    print("\n== router VM: when a step fails")
+    for fail in ("build", "switch", "reload", "set", "start"):
+        with RouterWorld(vm=fail != "build") as h:
+            before = h.text()
+            h.fail = {fail}
+            err = quiet_exit(lambda: h.router("on"))
+            check("ERROR" in err and not h.up and h.broken == [],
+                  f"on, {fail} fails: says so, and no router runs")
+            if fail in ("build", "switch", "reload"):
+                check(h.text() == before and h.live == DIRECT,
+                      "  the front ports are as they were")
+            h.fail = set()
+            h.router("off")
+            check(h.live == DIRECT and h.broken == [],
+                  "  off gets back to no router")
+    for fail in ("shutdown", "set", "reload"):
+        with RouterWorld() as h:
+            h.router("on")
+            h.fail = {fail}
+            err = quiet_exit(lambda: h.router("off"))
+            check("ERROR" in err and h.live == ROUTED,
+                  f"off, {fail} fails: GE0/0 does not join the front ports")
+            h.fail = set()
+            h.router("on")
+            check(h.up and h.broken == [], "  on brings it back")
+    with RouterWorld() as h:
+        h.fail = {"reload for good"}
+        h.live = {"swbr0": ["nic5"]}
+        check("did not work either" in quiet_exit(lambda: h.router("on")),
+              "a way back that fails too is not called done")
+    with RouterWorld() as h:
+        h.cabled = [("gi3", "your router, 192.168.1.1")]
+        before = h.text()
+        check("Nothing changed" in quiet_exit(lambda: h.router("on"))
+              and h.text() == before and h.log == [],
+              "a front port cabled to the home network stops it")
+    with RouterWorld(uplink=None) as h:
+        h.conf("910", off=False)
+        h.up = {"910"}          # started by hand in Proxmox
+        check_exits(lambda: h.go(v.cmd_uplink, port="GE0/0"), "qm shutdown",
+                    "no uplink while a router runs on the front ports")
+    with RouterWorld() as h:
+        h.write(h.text() + "\nauto wanbr0\niface wanbr0 inet manual\n"
+                           "\tbridge-ports nic3\n")
+        check(v.parse_wan(h.text()) == [], "somebody else's wanbr0 is theirs")
+        check("did not make" in quiet_exit(lambda: h.router("on")),
+              "and is not taken over")
+        check("wanbr0 already uses it" == v.nic_conflict(h.text(), "nic3"),
+              "nor is its port")
+        h.go(v.cmd_init)
+        check("\nauto wanbr0\n" in h.text(), "nor is it commented out")
+
+
+def test_router_which_vm():
+    """Notes are text anybody can edit, and a clone gets a copy of them."""
+    print("\n== router VM: which one it is")
+    with RouterWorld() as h:
+        h.router("on")
+        h.conf("910", notes="my router", off=False)
+        check("lost the line" in quiet_exit(lambda: h.router("off"))
+              and h.live == ROUTED and h.up == {"910"},
+              "off: a running router whose notes were edited stops it")
+        check("MISSING" in h.router("status"), "and status does not hide it")
+    with RouterWorld() as h:
+        h.router("on")
+        h.conf("101", name="clone")
+        for act in ("off", "on", "delete"):
+            check("Take it out" in quiet_exit(lambda: h.router(act))
+                  and h.live == ROUTED and h.up == {"910"},
+                  f"{act}: a clone with the same notes is not guessed at")
+    with RouterWorld(uplink=None) as h:
+        h.conf("101", name="clone")
+        h.conf("910", off=False)
+        h.up = {"910"}
+        check("ERROR" in quiet_exit(
+            lambda: h.go(v.cmd_uplink, port="GE0/0")),
+              "uplink looks at every marked VM, not the first")
+    with RouterWorld(vm=False) as h:
+        h.conf("100", notes="old box, replaced by encs-openwrt-router",
+               name="nas")
+        h.up = {"100"}
+        before = h.vmtext("100")
+        h.router("on")
+        check(h.vmtext("100") == before and h.up == {"100", "910"},
+              "a VM that only mentions the name is left alone")
+    with RouterWorld() as h:
+        h.router("on")
+        h.conf("200", notes="", name="opnsense", off=False)
+        h.up.add("200")
+        check("VM 200" in quiet_exit(lambda: h.router("off"))
+              and h.live == ROUTED, "off: another router on wanbr0 stops it")
+    with RouterWorld() as h:
+        h.conf("910", nets=True)
+        text = h.vmtext().replace("scsi0: local-lvm:vm-910-disk-0\n", "")
+        with open(os.path.join(h.vmconf, "910.conf"), "w") as f:
+            f.write(text)
+        check("no disk" in quiet_exit(lambda: h.router("on"))
+              and h.log == [], "a half-made router is not started")
+
+
+def test_router_interrupted():
+    print("\n== router VM: interrupted, or changed underneath")
+    for act, step in (("off", "reload"), ("on", "reload"), ("off", "set")):
+        with RouterWorld() as h:
+            if act == "off":
+                h.router("on")
+            h.at = {step: stop_here}    # killed, whatever no_interrupt does
+            try:
+                h.router(act)
+            except KeyboardInterrupt:
+                pass
+            h.router(act)
+            check(h.live == (DIRECT if act == "off" else ROUTED)
+                  and bool(h.up) == (act == "on") and h.broken == [],
+                  f"{act}, killed at {step}: running it again finishes it")
+    with RouterWorld() as h:
+        h.router("on")
+        h.at = {"reload": stop_here}
+        try:
+            h.router("off")
+        except KeyboardInterrupt:
+            pass
+        check("PROBLEM" in h.router("status"),
+              "status says that the live network is not as the file says")
+    with RouterWorld() as h:
+        h.router("on")
+        h.conf("200", notes="", name="opnsense", off=False)
+        h.at = {"set": lambda: h.up.add("200")}
+        check("VM 200" in quiet_exit(lambda: h.router("off"))
+              and h.live == ROUTED and h.broken == [],
+              "off: a router that starts halfway still stops it")
+    with RouterWorld() as h:
+        h.router("on")
+        h.live["swbr0"].append("vxlan7")
+        h.router("off")
+        check("nic0" in h.live["swbr0"], "a tunnel on swbr0 is not in the way")
+    with RouterWorld() as h:
+        h.write(h.text().replace("bridge-ports nic5 nic0",
+                                 "bridge-ports nic5 nic0 nic3"))
+        h.reload()
+        check("nothing to do" in h.router("off")
+              and h.live["swbr0"] == ["nic5", "nic0", "nic3"],
+              "off without a router leaves a second uplink alone")
+    with RouterWorld(vm=False) as h:
+        h.conf("950", notes="", off=False)
+        h.live["wanbr0"], h.up = ["nic3"], {"950"}
+        check("put the line" in quiet_exit(lambda: h.router("on"))
+              and h.log == [], "on: no second router next to an unknown one")
+    with RouterWorld(uplink="GE0/0", vm=False) as h:
+        # Their own wanbr0, with a web server on it. Nothing to do with us.
+        h.write(h.text() + "\nauto wanbr0\niface wanbr0 inet manual\n"
+                           "\tbridge-ports nic9\n")
+        h.conf("200", notes="", name="web", nets=False)
+        with open(os.path.join(h.vmconf, "200.conf"), "a") as f:
+            f.write("net0: virtio=aa,bridge=wanbr0\n")
+        h.up = {"200"}
+        h.reload()
+        check("PROBLEM" not in h.router("status"),
+              "somebody's own wanbr0 is no problem")
+        h.go(v.cmd_uplink, port="GE0/1")
+        check(v.parse_uplinks(h.text(), "nic5") == ["nic3"],
+              "and does not stop the uplink from being set")
+    with RouterWorld() as h:
+        real, v.shutil.copy2 = v.shutil.copy2, lambda *a: (
+            _ for _ in ()).throw(OSError("No space left on device"))
+        before = h.text()
+        try:
+            err = quiet_exit(lambda: h.router("on"))
+        finally:
+            v.shutil.copy2 = real
+        check("could not make a backup" in err and h.text() == before
+              and not h.up, "no room for a backup: nothing is changed")
+    # The real thing: Ctrl+C reaches a command that needs a second to clean up.
+    with tempfile.TemporaryDirectory() as d:
+        code = (f"import signal\nfrom importlib.machinery import "
+                f"SourceFileLoader as L\nimport importlib.util as u\n"
+                f"l=L('v',{v.__spec__.origin!r})\n"
+                f"m=u.module_from_spec(u.spec_from_loader('v',l))\n"
+                f"l.exec_module(m)\n"
+                f"signal.signal(signal.SIGINT,signal.default_int_handler)\n"
+                f"m.run_to_end(['bash','-c','trap \"sleep 1; touch {d}/clean;"
+                f" exit 1\" INT; touch {d}/up; while :; do sleep .1; done'])")
+        p = v.subprocess.Popen([sys.executable, "-B", "-c", code],
+                               start_new_session=True,
+                               stderr=v.subprocess.DEVNULL)
+        for _ in range(100):
+            if os.path.exists(f"{d}/up"):
+                break
+            v.time.sleep(.1)
+        v.time.sleep(.3)
+        os.killpg(p.pid, v.signal.SIGINT)
+        p.wait(20)
+        check(os.path.exists(f"{d}/clean"),
+              "Ctrl+C while the VM is being made lets it clean up")
+    with RouterWorld() as h:
+        h.at = {"wait": stop_here}
+        check("Done" in h.router("on") and h.log[-1] == "blink",
+              "Ctrl+C during the wait skips only the wait")
+    for act, step in (("on", "build create --yes"), ("off", "shutdown")):
+        with RouterWorld(vm=act == "off") as h:
+            if act == "off":
+                h.router("on")
+            mine = lambda: h.write(h.text().replace("10.0.0.10/24",
+                                                    "10.0.0.99/24"))
+            h.at = {step: mine}
+            err = quiet_exit(lambda: h.router(act))
+            check("10.0.0.99/24" in h.text() and "changed by something" in err,
+                  f"{act}: a change made meanwhile is not overwritten")
+            check("ERROR" in err and h.broken == [], "  and it says so")
+    with RouterWorld() as h:
+        h.router("on")
+        h.live["swbr0"].append("nic9")
+        check("nic9 is still in swbr0" in h.router("status"),
+              "any card left on the front ports' bridge is noticed")
+    with RouterWorld() as h:
+        h.router("on")
+        h.write(h.text().replace("bridge-ports nic5\n",
+                                 "bridge-ports nic5 nic3\n"))
+        check("way around the router" in h.router("status"),
+              "an uplink added in the GUI next to the router is called out")
+    with RouterWorld() as h:
+        with open(v.LOCK, "w") as held:
+            v.fcntl.flock(held, v.fcntl.LOCK_EX)
+            check("another encs-switch-vnet" in quiet_exit(
+                lambda: h.router("on")) and h.log == [],
+                  "two at a time are not possible")
+    with RouterWorld() as h:
+        before = h.text()
+        real, v.os.replace = v.os.replace, lambda *a: (_ for _ in ()).throw(
+            OSError("No space left on device"))
+        try:
+            err = quiet_exit(lambda: h.go(v.cmd_uplink, port="GE0/1"))
+        finally:
+            v.os.replace = real
+        check("did not change it" in err and h.text() == before
+              and ".interfaces.encs-new" not in os.listdir(h.d.name),
+              "a full disk leaves the old file whole")
+
+
+def test_router_helpers():
+    print("\n== router VM: links and cables")
+    posts = []
+
+    class Sw:
+        fails = 0
+
+        def login(self): pass
+        def logout(self): pass
+
+        def set_port_admin(self, n, up):
+            if up and Sw.fails:
+                Sw.fails -= 1
+                raise v.t.SwitchError("busy")
+            posts.append((n, up))
+
+        def macs(self):
+            return [{"interfaceName": p, "MACAddress": m, "VLANID": vid}
+                    for p, m, vid in (("te2", "aa:bb:cc:00:00:01", "1"),
+                                      ("gi5", "AA:BB:CC:00:00:02", "1"),
+                                      ("gi3", "AA:BB:CC:00:00:02", "100"))]
+
+        def set_vlan_interface(self, n, **kw):
+            posts.append((n, kw))
+
+    acc = lambda vid: {"switchportModeAdmin": "11", "accessPVID": vid}
+    port = lambda a, l: {"adminState": a, "linkState": l}
+    real = v.t.Switch, v.switch_state, v.home_macs, v.time.sleep
+    try:
+        v.t.Switch, v.time.sleep = Sw, lambda s: None
+        v.switch_state = lambda sw: {
+            "ifvlans": {"gi0": acc("1"), "gi1": acc("1"), "gi2": acc("1"),
+                        "gi3": acc("100"), "te2": acc("1")},
+            "ports": {"gi0": port("1", "1"), "gi1": port("1", "2"),
+                      "gi2": port("2", "2"), "gi3": port("1", "1"),
+                      "te2": port("1", "1")}}
+        with contextlib.redirect_stdout(io.StringIO()):
+            v.blink_ports()
+        check(posts == [("gi0", False), ("gi0", True)],
+              "only live front ports in VLAN 1 restart, never te2")
+        posts.clear()
+        Sw.fails = 2
+        with contextlib.redirect_stdout(io.StringIO()):
+            v.blink_ports()
+        check(posts[-1] == ("gi0", True), "a port is not left off by one error")
+        v.home_macs = lambda: {"aabbcc000001": "a", "aabbcc000002": "b"}
+        inside, others, cabled = v.front_port_state()
+        check((inside, others) == (["gi0", "gi1", "gi2"], ["gi3"]),
+              "ports are sorted by whether they are in VLAN 1")
+        check(cabled == [("gi5", "b")],
+              "the home router behind a front port is seen, but not behind "
+              "te2 or in another VLAN")
+        posts.clear()
+        with RouterWorld() as h:
+            v.front_port_state = lambda: (["gi0"], ["gi3"], [])
+            h.router("on")
+            rm = lambda **kw: h.go(v.cmd_remove, **dict(dict(
+                vlan="100", ports=None, delete=False, no_save=True), **kw))
+            check("unplug that cable" in quiet_exit(rm) and posts == [],
+                  "remove does not move a cable from home behind the router")
+            check("unplug that cable" in quiet_exit(lambda: rm(force=True))
+                  and posts == [], "not even with --force")
+            h.router("off")
+            rm()
+            check([p[0] for p in posts] == ["gi3"],
+                  "without a router it works as before")
+    finally:
+        v.t.Switch, v.switch_state, v.home_macs, v.time.sleep = real
+    check(v.net_opts("virtio=aa:bb,bridge=swbr0,tag=100,link_down=1", tag="1",
+                     link_down=None) == "virtio=aa:bb,bridge=swbr0,tag=1",
+          "net options change in place")
 
 
 def test_uplink_ports():
@@ -870,6 +1429,9 @@ def main():
                test_uplink_lifecycle,
                test_uplink_after_the_gui_rewrote_the_file,
                test_uplink_refusals, test_uplink_ports, test_mgmt_comment,
+               test_router_mode, test_router_mode_failures,
+               test_router_which_vm, test_router_interrupted,
+               test_router_helpers,
                test_every_stanza_is_labelled, test_prune_backplane_replay,
                test_startup_plan, test_boot_unit_ships_and_is_ordered,
                test_staged_gui_changes,

@@ -31,8 +31,8 @@ install.sh will:
     (the VLAN iface CANNOT be called enp8s0f1np1.2363 — 16 chars exceeds the
     15-char IFNAMSIZ limit and ip link rejects it)
   * persist that to /etc/network/interfaces
-  * install encs-switch-tui, encs-switch-api and encs-switch-vnet to
-    /usr/local/sbin
+  * install encs-switch-tui, encs-switch-api, encs-switch-vnet and
+    encs-router-vm to /usr/local/sbin
   * install and enable encs-switch-replay.service
   * verify the switch answers
   * OFFER to create swbr0 (see below) - it explains what changes and does
@@ -96,12 +96,17 @@ step for you; these do it later, or again:
     encs-switch-vnet add 100 --ports gi0   or name them: VLAN 100 -> GE1/0
     qm set 901 --net1 virtio,bridge=swbr0,tag=100
     encs-switch-vnet status                both halves, and which VM is where
+    encs-switch-vnet uplink GE0/0          front ports directly on the network
+                                           that GE0/0 is cabled to
+    encs-switch-vnet router on | off       or behind a router VM that has GE0/0
+                                           to itself, as under NFVIS
     encs-switch-vnet teardown              undo it - VMs go back to vmbr0
 
 The TUI has the same thing under TAB -> vnet: n creates the bridge, D removes
 it, ENTER assigns a front jack to the selected VLAN. Both print the diff of
 /etc/network/interfaces and write nothing until you confirm; neither runs
-'ifreload -a' for you.
+'ifreload -a' for you. R switches between no router and a router VM, and that
+one does go live at once.
 
 The stanzas live in /etc/network/interfaces itself, between markers. Proxmox
 does not read sourced files - its own header says so - so a bridge in
@@ -160,6 +165,7 @@ CONTENTS
   encs-switch-tui              the management UI; also --save/--apply/--status
   encs-switch-api              low-level XML API client for scripting
   encs-switch-vnet             VM <-> front-port networks (bridge + VLAN)
+  encs-router-vm               makes the router VM for 'router on' (OpenWrt)
   encs-switch-replay.service   reapplies switch config after a cold boot
   encs-switch-startup.service  fixes the Marvell's hostpci address and guest
                                boot order before the guests start

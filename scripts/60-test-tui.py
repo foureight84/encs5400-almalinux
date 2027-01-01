@@ -995,6 +995,57 @@ def test_config_roundtrip():
               "files are replayed in filename order")
 
 
+def test_every_mode_saves_its_own_vlans():
+    """An access port was saved without its VLAN, so a power-off moved it to
+    VLAN 1 - past the router that VLAN was there for (hardware, 2026-12-31)."""
+    print("each switchport mode saves the VLANs that count in it")
+    sw = FakeSwitch()
+    base = {"generalPVID": "1", "generalTaggedVLANs": "",
+            "generalUntaggedVLANs": "", "accessPVID": "1",
+            "trunkNativeVID": "1", "trunkMemberVLANs": "1"}
+    sw.vlan_interfaces = lambda: [
+        dict(base, interfaceName="gi0", switchportModeAdmin="10",
+             generalPVID="30", generalTaggedVLANs="100"),
+        dict(base, interfaceName="gi1", switchportModeAdmin="11",
+             accessPVID="100"),
+        dict(base, interfaceName="gi2", switchportModeAdmin="12",
+             trunkNativeVID="5", trunkMemberVLANs="5,100-102"),
+        dict(base, interfaceName="LAG1", switchportModeAdmin="10"),
+        dict(base, interfaceName="gi3", switchportModeAdmin="11",
+             accessPVID="300")]
+    sw.vlans = lambda: [{"VLANID": i, "VLANName": ""}
+                        for i in ("1", "5", "30", "100", "2363")]
+    with tempfile.TemporaryDirectory() as d:
+        t.save_config(sw, d)
+        root = ET.parse(os.path.join(d, "25-vlan-ports.xml")).getroot()
+        got = {e.findtext("interfaceName"):
+               {c.tag: c.text for c in e if c.tag != "interfaceName"}
+               for e in root.iter("Entry")}
+        check(t.stale_vlan_save(d) == [], "a fresh save is complete")
+        names = [e.findtext("interfaceName") for e in root.iter("Entry")]
+        check(names == ["gi0", "gi1", "gi2", "gi3", "LAG1"],
+              "front ports are written before LAGs")
+        with open(os.path.join(d, "25-vlan-ports.xml"), "w") as f:
+            f.write("<D><VLANInterfaceISList>" + "".join(
+                f"<Entry><interfaceName>gi{i}</interfaceName>"
+                f"<switchportModeAdmin>{m}</switchportModeAdmin>"
+                f"<generalPVID>1</generalPVID></Entry>"
+                for i, m in enumerate(("10", "11", "12")))
+                + "</VLANInterfaceISList></D>")
+        check(t.stale_vlan_save(d) == ["gi1", "gi2"],
+              "a file from an older version is recognised")
+    check(got["gi1"] == {"switchportModeAdmin": "11", "accessPVID": "100"},
+          "an access port keeps its VLAN")
+    check(got["gi2"] == {"switchportModeAdmin": "12", "trunkNativeVID": "5",
+                         "trunkMemberVLANs": "5,100-102"},
+          "a trunk port keeps its native VLAN and members")
+    check(got["gi3"]["accessPVID"] == "1",
+          "a VLAN that was deleted is not saved as a port's own")
+    check(got["gi0"] == {"switchportModeAdmin": "10", "generalPVID": "30",
+                         "generalTaggedVLANs": "100"},
+          "a general port is saved as before")
+
+
 def test_config_defaults_are_not_saved():
     print("an unconfigured area writes no file")
     sw = FakeSwitch()
@@ -1235,6 +1286,118 @@ def test_vnet_view():
     up["members"] = ["nic5"]
     check(any("run ifreload -a" in x for x in t.vnet_summary(up)),
           "written but not applied says so")
+
+    vm = {"id": "910", "name": "ENCS-OpenWRT", "running": True}
+    on = dict(up, uplinks=[], wan=[("GE0/0", "nic0", "link up")], router=vm)
+    lines = t.vnet_summary(on)
+    check(any("mode: router VM" in x and "ENCS-OpenWRT (910) running" in x
+              for x in lines)
+          and any("GE0/0 belongs to the router" in x for x in lines),
+          "router mode names the VM and the port it owns")
+    check(not any("uplink: none" in x for x in lines),
+          "and does not ask for an uplink")
+    on["router"] = dict(vm, running=False)
+    check(any("NOT RUNNING" in x for x in t.vnet_summary(on)),
+          "a stopped router is called out")
+    on["router"] = None
+    check(any("MISSING" in x for x in t.vnet_summary(on)),
+          "so is one that was deleted by hand")
+    check(any("is kept, switched off" in x for x in t.vnet_summary(
+        dict(up, router=dict(vm, running=False)))),
+          "no router says the VM is still there")
+
+    lines = t.vnet_summary(dict(on, router=dict(vm, running=False),
+                                problem="word " * 40))
+    check(all(len(x) <= 77 for x in lines)
+          and any(x.startswith("PROBLEM: ") for x in lines),
+          "a problem is shown, in lines that fit 80 columns")
+
+    # R asks, previews, and only then does it.
+    ui, asked = headless_ui(sw), []
+    ui.suspend, ui.refresh_data = lambda fn: fn(), lambda *a, **k: None
+    real = (vn.cmd_router, vn.home_network, vn.vm_users)
+    typed = builtins.input
+    try:
+        vn.cmd_router = lambda a: asked.append(
+            (a.action, a.yes, a.wan, a.lan, a.manage_from))
+        vn.home_network = lambda: "192.168.1.0/24"
+        ui.extra = lambda: {"bridge_up": True}
+        ui.prompt = lambda *a, **k: "r"
+        replies = iter(["", "", "", "yes"])
+        builtins.input = lambda *_: next(replies)
+        ui.act_vnet_mode()
+        new = ("GE0/0", None, "192.168.1.0/24")
+        check(asked == [("on", False, *new), ("on", True, *new)],
+              "the first time it asks for port, address and web access")
+        ui.extra = lambda: {"bridge_up": True, "router": vm,
+                            "wan": [("GE0/0", "nic0", "link up")]}
+        cuts = []
+        vn.cmd_router = lambda a: (cuts.append(a.no_uplink), asked.append(
+            (a.action, a.yes, a.wan, a.lan, a.manage_from)))
+        for key, want in (("n", "off"), ("x", "off"), ("d", "delete")):
+            ui.prompt = lambda *a, **k: key
+            asked.clear()
+            builtins.input = lambda *_: "no"
+            ui.act_vnet_mode()
+            check(asked == [(want, False, None, None, None)],
+                  f"{want}: anything but yes changes nothing")
+        check(cuts == [False, True, False], "only x leaves the uplink out")
+        ui.prompt = lambda *a, **k: None
+        asked.clear()
+        ui.act_vnet_mode()
+        check(asked == [], "ESC changes nothing")
+
+        def broken(a):
+            raise OSError("no such tool")
+        vn.cmd_router = broken
+        ui.prompt = lambda *a, **k: "d"
+        ui.act_vnet_mode()
+        check(True, "an error on the host side does not end the TUI")
+        ui._vnet = lambda: type("Old", (), {"BRIDGE": "swbr0"})()
+        said = []
+        ui.set_msg = lambda m, **k: said.append(m)
+        ui.act_vnet_mode()
+        check(any("older than this TUI" in m for m in said),
+              "an encs-switch-vnet without modes says to update")
+
+        # A port cabled home must not end up in VLAN 1, by whatever route.
+        ui = headless_ui(sw)
+        real_cable = vn.cable_behind_router
+        try:
+            vn.cable_behind_router = lambda s, ports: "leads home"
+            ui.view, ui.data["vlans"] = "vlans", sw.vlans()
+            ui.sel = [i for i, r in enumerate(ui.data["vlans"])
+                      if r["VLANID"] == "100"][0]
+            for what, keys in (("removed", ["r", "gi0"]),
+                               ("trunk, tagged", ["a", "gi0", "t", "n"]),
+                               ("general, tagged", ["a", "gi0", "g", "t"])):
+                sw.posts.clear()
+                ui.answers = list(keys)
+                ui.act_vlan_ports()
+                check(not sw.posts, f"cabled home: not {what}")
+            sw.posts.clear()
+            ui.answers = ["a", "gi0", "a"]
+            ui.act_vlan_ports()
+            check(len(sw.posts) == 1, "cabled home: a VLAN of its own is fine")
+            check(ui.ports_in_vlan("1") == ["gi0"]
+                  and ui.cabled_home(["gi0"]) and not ui.cabled_home([]),
+                  "deleting a VLAN looks at the ports in it")
+        finally:
+            vn.cable_behind_router = real_cable
+
+        vn.vm_users = lambda bridge=None: (
+            {"100": ["901 net1"]} if bridge is None else {None: ["902 net0"]})
+        parse, vn.parse_vnets = vn.parse_vnets, lambda text: [("dmz", "200")]
+        try:
+            check("VM 901" in ui.vlan_delete_question("100")
+                  and "VM 902" in ui.vlan_delete_question("200")
+                  and "VM" not in ui.vlan_delete_question("300"),
+                  "deleting a VLAN names the VM on it, or on its bridge")
+        finally:
+            vn.parse_vnets = parse
+    finally:
+        vn.cmd_router, vn.home_network, vn.vm_users = real
+        builtins.input = typed
 
     # u hands the tool the panel label that was picked, and nothing on ESC.
     ui, asked = headless_ui(sw), []
@@ -1678,6 +1841,7 @@ def main():
                test_actions, test_vlan_lists, test_vlan_membership_merges,
                test_mirror_guard_without_ports_view, test_no_empty_set_elements,
                test_guards, test_config_roundtrip,
+               test_every_mode_saves_its_own_vlans,
                test_config_defaults_are_not_saved,
                test_config_extended_roundtrip,
                test_everything_writable_is_replayed, test_vnet_view,

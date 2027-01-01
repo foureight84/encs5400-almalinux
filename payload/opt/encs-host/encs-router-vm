@@ -1,0 +1,365 @@
+#!/bin/bash
+# Make the router VM for "encs-switch-vnet router on": OpenWrt, between the
+# front ports and GE0/x, the way NFVIS did with Cisco's.
+#
+# Most people never run this by hand: "encs-switch-vnet router on", or R in the
+# TUI's vnet view, calls it when there is no router VM yet. Run it first to
+# choose more than they ask for. Needs the Proxmox host and internet.
+#
+#   encs-router-vm create      # makes the VM and leaves it off
+#   encs-router-vm remove      # deletes it, with its disk and settings
+#   encs-router-vm build       # only makes the disk image
+#
+# Options for create and build:
+#   --lan 10.54.0.1/24  the router's own address behind it, and its DHCP range
+#   --name ENCS-OpenWRT its host name, and the VM's name
+#   --id 910            VM number. Without it, 910 or the next free one.
+#   --isolate           devices behind it reach the internet, not your network
+#   --manage-from CIDR  allow its web page and SSH from there, for instance
+#                       192.168.1.0/24. Otherwise only from behind it.
+#   --packages "a b"    extra OpenWrt packages, installed at the first start
+#   --storage NAME      where the disk goes. Without it, local-lvm, or else the
+#                       first storage that takes VM disks.
+#   --memory 256   --yes
+#   --out FILE          where build puts the image (ENCS-OpenWRT.qcow2)
+#
+# It downloads the official OpenWrt image, checks its SHA256, and adds the
+# settings above, a random root password, and the SSH keys that may log in to
+# this host as root. An image made with build holds those too: do not share it.
+#
+# Why 10.54.0.1: a router cannot use the same range on both sides. Home routers
+# tend to be 192.168.0.1, 192.168.1.1 (Cisco's NFVIS default too) or 10.0.0.1.
+set -uo pipefail
+
+VER=25.12.7
+SHA=968ef1e1c9aaa312048a13f175c9fe98de758b304fffa08cb9e61e182fca4821
+IMG=openwrt-$VER-x86-64-generic-ext4-combined.img.gz
+URL=https://downloads.openwrt.org/releases/$VER/targets/x86/64/$IMG
+CACHE=/var/cache/encs-openwrt
+MARK=encs-openwrt-router     # a line of its own in the VM's notes: how the tools know it is ours
+NOTE="Made by encs-router-vm. Keep the line above: encs-switch-vnet finds the router VM by it. Remove it from a clone."
+CONFS=/etc/pve/qemu-server
+
+marked() { sed '/^\[/q' "$CONFS/$1.conf" 2>/dev/null | grep -E "^#$MARK[[:space:]]*\$" >/dev/null; }
+
+say() { echo "==> $*"; }
+die() { echo "ERROR: $*" >&2; exit 1; }
+
+id='' lan='' name=ENCS-OpenWRT out='' isolate=0 manage='' storage=''
+made='' mnt='' loop='' work=''     # what cleanup undoes: never from the environment
+memory=256 yes=0 packages='qemu-ga luci-proto-wireguard'
+
+valid_cidr() {  # a.b.c.d/n
+    local a b c d n
+    [[ $1 =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})/([0-9]{1,2})$ ]] || return 1
+    a=${BASH_REMATCH[1]} b=${BASH_REMATCH[2]} c=${BASH_REMATCH[3]} d=${BASH_REMATCH[4]} n=${BASH_REMATCH[5]}
+    [ "$a" -le 255 ] && [ "$b" -le 255 ] && [ "$c" -le 255 ] && [ "$d" -le 255 ] && [ "$n" -le 32 ]
+}
+
+parse() {
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --isolate) isolate=1; shift; continue ;;
+            --yes|-y)  yes=1; shift; continue ;;
+        esac
+        [ $# -ge 2 ] || die "$1 needs a value"
+        case "$1" in
+            --id) id=$2 ;; --lan) lan=$2 ;; --manage-from) manage=$2 ;; --storage) storage=$2 ;;
+            --memory) memory=$2 ;; --name) name=$2 ;; --out) out=$2 ;; --packages) packages="$packages $2" ;;
+            *) die "unknown option $1" ;;
+        esac
+        shift 2
+    done
+    [[ ${id:-910} =~ ^[1-9][0-9]{2,8}$ ]] || die "--id must be a VM number from 100 up"
+    [[ $memory =~ ^[0-9]+$ ]] && [ "$memory" -ge 128 ] || die "--memory is in MB, 128 or more"
+    # It becomes a VM name, and Proxmox takes only names that work in DNS.
+    [[ $name =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$ ]] || die "--name takes letters, digits and dashes"
+    [ -z "$manage" ] || valid_cidr "$manage" || die "--manage-from must look like 192.168.1.0/24"
+    [[ $packages =~ ^[a-zA-Z0-9\ ._+-]*$ ]] || die "--packages is a list of package names"
+}
+
+# ask <variable> <question> <default>: only when it was not given, and somebody
+# is there to answer.
+ask() {
+    local a=''
+    [ -z "${!1}" ] || return 0
+    if [ "$yes" = 0 ] && [ -t 0 ]; then read -rp "$2${3:+ [$3]}: " a; fi
+    printf -v "$1" '%s' "${a:-$3}"
+}
+
+ask_lan() {
+    ask lan "The router's own address behind it" 10.54.0.1/24
+    [[ $lan == */* ]] || lan=$lan/24
+    valid_cidr "$lan" && [ "${lan#*/}" -ge 8 ] && [ "${lan#*/}" -le 29 ] || die "--lan must look like 10.54.0.1/24"
+    local over; over=$(ip -4 route show root "$lan"; ip -4 route show match "${lan%/*}" | grep -v ^default)
+    [ -z "$over" ] || die "$lan overlaps a network this host already uses. Pick another with --lan."
+}
+
+confirm() {
+    [ "$yes" = 1 ] && return 0
+    [ -t 0 ] || die "nothing changed. Add --yes to run this without a terminal"
+    local a; read -rp "$1 [y/N] " a; [[ $a == [yY]* ]] || die "nothing changed"
+}
+
+# Runs once inside the router, before its network starts.
+first_boot() {  # first_boot <lan mac> <wan mac>
+    cat <<EOF
+#!/bin/sh
+# Written by encs-router-vm.
+# Find the cards by address, not by order. Mixing them up would put this
+# router's DHCP server on your own network.
+nic() { for d in /sys/class/net/eth*; do [ "\$(cat \$d/address)" = "\$1" ] && basename \$d; done; }
+LAN=\$(nic $1); WAN=\$(nic $2)
+uci set system.@system[0].hostname='$name'
+for o in ipaddr netmask ip6assign; do uci -q delete network.lan.\$o; done
+if [ -n "\$LAN" ] && [ -n "\$WAN" ]; then
+    uci -q delete network.@device[0].ports
+    uci add_list network.@device[0].ports="\$LAN"
+    uci set network.lan.ipaddr='$lan'
+    for i in wan wan6; do uci set network.\$i=interface; uci set network.\$i.device="\$WAN"; done
+    uci set network.wan.proto='dhcp'; uci set network.wan6.proto='dhcpv6'
+else
+    uci set network.lan.proto='none'
+    logger -t encs-router "network cards not found, LAN left off"
+fi
+EOF
+    [ "$isolate" = 0 ] || cat <<'EOF'
+uci batch <<U
+set firewall.encs_isolate=rule
+set firewall.encs_isolate.name='No access to the local network'
+set firewall.encs_isolate.src='lan'
+set firewall.encs_isolate.dest='wan'
+set firewall.encs_isolate.family='ipv4'
+set firewall.encs_isolate.proto='all'
+add_list firewall.encs_isolate.dest_ip='10.0.0.0/8'
+add_list firewall.encs_isolate.dest_ip='172.16.0.0/12'
+add_list firewall.encs_isolate.dest_ip='192.168.0.0/16'
+set firewall.encs_isolate.target='REJECT'
+set firewall.encs_isolate6=rule
+set firewall.encs_isolate6.name='No IPv6 past the router'
+set firewall.encs_isolate6.src='lan'
+set firewall.encs_isolate6.dest='wan'
+set firewall.encs_isolate6.family='ipv6'
+set firewall.encs_isolate6.proto='all'
+set firewall.encs_isolate6.target='REJECT'
+U
+EOF
+    [ -z "$manage" ] || cat <<EOF
+uci batch <<U
+set firewall.encs_manage=rule
+set firewall.encs_manage.name='Manage from your network'
+set firewall.encs_manage.src='wan'
+set firewall.encs_manage.src_ip='$manage'
+set firewall.encs_manage.proto='tcp'
+set firewall.encs_manage.dest_port='22 80 443'
+set firewall.encs_manage.target='ACCEPT'
+U
+EOF
+    echo 'uci commit'
+    echo 'exit 0'
+}
+
+# The guest agent opens its port by name. Elsewhere udev makes that name, and
+# OpenWrt has no udev, so qemu-ga would crash in a loop.
+agent_port() {
+    cat <<'EOF'
+#!/bin/sh /etc/rc.common
+START=95
+start() {
+    mkdir -p /dev/virtio-ports
+    for p in /sys/class/virtio-ports/*; do
+        n=$(cat $p/name 2>/dev/null)
+        [ -n "$n" ] && ln -sf ../${p##*/} "/dev/virtio-ports/$n"
+    done
+    return 0
+}
+EOF
+}
+
+# Installs the packages once there is internet, then switches itself off.
+package_service() {
+    cat <<'EOF'
+#!/bin/sh /etc/rc.common
+START=99
+USE_PROCD=1
+start_service() {
+    procd_open_instance
+    procd_set_param command /usr/sbin/encs-packages
+    procd_close_instance
+}
+EOF
+}
+package_job() {
+    cat <<EOF
+#!/bin/sh
+for i in \$(seq 60); do
+    if apk update >/dev/null 2>&1 && apk add $packages >/tmp/encs-packages.log 2>&1; then
+        logger -t encs-router "packages installed: $packages"
+        /etc/init.d/encs-packages disable
+        /etc/init.d/uhttpd restart; /etc/init.d/network restart
+        exit 0
+    fi
+    sleep 10
+done
+logger -t encs-router "packages NOT installed, see /tmp/encs-packages.log. Tried again at the next start."
+EOF
+}
+
+cleanup() {
+    [ -z "${mnt:-}" ] || ! mountpoint -q "$mnt" || umount "$mnt"
+    [ -z "${loop:-}" ] || losetup -d "$loop" 2>/dev/null
+    [ -z "${work:-}" ] || rm -rf "$work"
+    # Interrupted or failed halfway: do not leave half a router behind.
+    [ -z "${made:-}" ] || { echo "Removing the unfinished VM $made" >&2; qm destroy "$made" --purge >/dev/null 2>&1; }
+}
+
+prepare_image() {   # prepare_image <lan mac> <wan mac> <password>; sets $disk
+    local hash
+    mkdir -p "$CACHE"
+    if ! echo "$SHA  $CACHE/$IMG" | sha256sum -c --status 2>/dev/null; then
+        say "Downloading OpenWrt $VER"
+        curl -fsSL --retry 2 --connect-timeout 10 "$URL" -o "$CACHE/$IMG" || die "download failed: $URL"
+        echo "$SHA  $CACHE/$IMG" | sha256sum -c --quiet || { rm -f "$CACHE/$IMG"; die "the download does not match its SHA256"; }
+    fi
+    say "Preparing the disk"
+    work=$(mktemp -d /var/tmp/encs-openwrt.XXXXXX) || die "no space in /var/tmp"
+    trap cleanup EXIT
+    disk=$work/disk.raw mnt=$work/mnt; mkdir "$mnt"
+    gunzip -c "$CACHE/$IMG" > "$disk" || die "could not unpack the image"
+    truncate -s 1G "$disk"
+    echo ', +' | sfdisk -q -N 2 "$disk" || die "could not enlarge the disk"
+    loop=$(losetup -fP --show "$disk") || die "could not open the disk image"
+    udevadm settle
+    e2fsck -fy "${loop}p2" >/dev/null 2>&1; [ $? -le 2 ] || die "the image has a damaged file system"
+    resize2fs "${loop}p2" >/dev/null 2>&1 || die "could not enlarge the file system"
+    mount "${loop}p2" "$mnt" || die "could not open the image"
+
+    first_boot "$1" "$2" > "$mnt/etc/uci-defaults/99-encs-router"
+    package_service > "$mnt/etc/init.d/encs-packages"
+    package_job > "$mnt/usr/sbin/encs-packages"
+    agent_port > "$mnt/etc/init.d/encs-agent-port"
+    chmod 755 "$mnt/etc/init.d/encs-agent-port" "$mnt/etc/init.d/encs-packages" "$mnt/usr/sbin/encs-packages"
+    # Enabled here and not by the first boot script: by the time that runs, the
+    # list of services to start has been made, and this would wait a reboot.
+    ln -s ../init.d/encs-packages "$mnt/etc/rc.d/S99encs-packages"
+    ln -s ../init.d/encs-agent-port "$mnt/etc/rc.d/S95encs-agent-port"
+    hash=$(openssl passwd -6 -stdin <<< "$3") || die "could not set the password"
+    sed -i "s|^root:[^:]*:|root:$hash:|" "$mnt/etc/shadow"
+    grep -qF "$hash" "$mnt/etc/shadow" || die "could not set the password"
+    if [ -s /root/.ssh/authorized_keys ]; then
+        install -m 0600 /root/.ssh/authorized_keys "$mnt/etc/dropbear/authorized_keys"
+    fi
+    sync; umount "$mnt" && losetup -d "$loop" || die "could not close the disk image"
+    loop=''
+}
+
+mac() { printf 'bc:24:11:%s' "$(openssl rand -hex 3 | sed 's/../&:/g; s/:$//')"; }
+
+# The VM's settings, shared by create and the command that build prints.
+# net0 is the front ports' side on purpose. An OpenWrt that lost its settings
+# puts 192.168.1.1 and a DHCP server on its first card, and that must not be
+# your network. tag=1 keeps it to VLAN 1: without a tag the card gets every
+# VLAN, the one that manages the switch included. wanbr0 exists only while the
+# router is in use, so Proxmox refuses to start the VM at any other time, and
+# the unplugged cables (link_down) are there in case somebody makes that bridge.
+vm_args() {  # vm_args <lan mac> <wan mac>
+    echo --name "$name" --ostype l26 --machine q35 --cpu host --cores 2 \
+        --memory "$memory" --scsihw virtio-scsi-pci --serial0 socket --vga serial0 --agent 1 --onboot 0 \
+        --net0 "virtio=$1,bridge=swbr0,tag=1,link_down=1" --net1 "virtio=$2,bridge=wanbr0,link_down=1"
+}
+
+# Containers have numbers too, and so do the other machines of a cluster.
+taken() { grep -qs "\"$1\":" /etc/pve/.vmlist || qm status "$1" >/dev/null 2>&1; }
+
+pick_id() {
+    [ -n "$id" ] && { ! taken "$id" || die "VM $id exists already. Pick another with --id"; return; }
+    id=910; while taken "$id"; do id=$((id+1)); done
+}
+
+pick_storage() {
+    local all; all=$(pvesm status --content images 2>/dev/null | awk 'NR>1 && $3=="active" {print $1}')
+    if [ -z "$storage" ]; then
+        storage=$(grep -x local-lvm <<< "$all" || head -1 <<< "$all")
+        [ -n "$storage" ] || die "no storage here takes VM disks. Allow 'Disk image' on one under Datacenter > Storage"
+    fi
+    grep -qx -- "$storage" <<< "$all" || die "$storage is not a storage that takes VM disks. These are: $(echo $all)"
+}
+
+create() {
+    parse "$@"
+    [ "$(id -u)" = 0 ] || die "run this as root"
+    local t lm wm pass c
+    for t in qm sfdisk losetup resize2fs openssl curl; do
+        command -v $t >/dev/null || die "$t not found. This runs on the Proxmox host."
+    done
+    for c in "$CONFS"/*.conf; do
+        c=$(basename "$c" .conf); ! marked "$c" || die "there is a router VM already: $c"
+    done
+    pick_id; pick_storage
+    ask_lan
+
+    echo "$name: VM $id, OpenWrt $VER, $memory MB, on $storage"
+    echo "  its address  $lan, and it hands out addresses there"
+    [ "$isolate" = 1 ] && echo "  isolation    internet only, no access to private addresses" ||
+        echo "  isolation    off: devices behind it can also reach your network"
+    echo "  managed from ${manage:-behind the router only}"
+    echo "  packages     $packages"
+    confirm "Create it?"
+
+    lm=$(mac) wm=$(mac) pass=$(openssl rand -hex 8)
+    prepare_image "$lm" "$wm" "$pass"
+    say "Creating VM $id"
+    # shellcheck disable=SC2046  # no value in there has a space
+    qm create "$id" $(vm_args "$lm" "$wm") || die "could not create the VM"
+    made=$id
+    qm set "$id" --scsi0 "$storage:0,import-from=$disk,discard=on" --boot order=scsi0 >/dev/null ||
+        die "could not put the disk on $storage"
+    # The mark comes last, so that only a finished VM is ever used.
+    qm set "$id" --description "$MARK"$'\n'"$NOTE" >/dev/null || die "could not finish VM $id"
+    made=''
+    echo
+    echo "Made VM $id. It is off until: encs-switch-vnet router on"
+    echo "  web page  https://${lan%/*} from behind it${manage:+, or its GE0/x address from $manage}"
+    echo "  login     root / $pass     <- write this down, it is not stored"
+    echo "  console   qm terminal $id  (Ctrl+O to leave)"
+}
+
+build() {
+    parse "$@"; id=${id:-910} storage=${storage:-local-lvm}
+    [ "$(id -u)" = 0 ] || die "run this as root"
+    ask_lan
+    local lm wm pass; lm=$(mac) wm=$(mac) pass=$(openssl rand -hex 8); out=${out:-$name.qcow2}
+    [ ! -e "$out" ] || die "$out exists already"
+    prepare_image "$lm" "$wm" "$pass"
+    (umask 077; qemu-img convert -O qcow2 "$disk" "$out") || die "could not write $out"
+    cat <<EOF
+
+Made $out: $name, $lan, login root / $pass
+It knows its two network cards by these addresses, so keep them:
+
+  qm create $id $(vm_args "$lm" "$wm")
+  qm set $id --scsi0 $storage:0,import-from=$(readlink -f "$out") --boot order=scsi0
+  qm set $id --description $MARK
+  encs-switch-vnet router on
+EOF
+}
+
+remove() {
+    parse "$@"; id=${id:-910}
+    [ "$(id -u)" = 0 ] || die "run this as root"
+    qm config "$id" >/dev/null 2>&1 || die "there is no VM $id"
+    marked "$id" || die "VM $id was not made by this tool, so it is left alone"
+    [[ $(qm status "$id") == *stopped* ]] || die "VM $id is running. First: encs-switch-vnet router off"
+    echo "This deletes VM $id with its disk and all its settings."
+    confirm "Delete it?"
+    qm destroy "$id" --purge || die "could not delete VM $id"
+}
+
+[ -n "${ENCS_SOURCE_ONLY:-}" ] && return 0      # for the tests
+cmd=${1:-}; [ $# -gt 0 ] && shift
+case "$cmd" in
+    create) create "$@" ;;
+    build)  build "$@" ;;
+    remove) remove "$@" ;;
+    *) sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac

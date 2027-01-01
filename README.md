@@ -264,7 +264,7 @@ Either way, `install.sh` does the rest: finds the X710 backplane port **by
 driver rather than by name** (it is `enp8s0f1np1` on one box and something else
 on the next), creates the `sw2363` VLAN interface at `169.254.1.1/16` with MTU
 9216, persists it to `/etc/network/interfaces`, installs `encs-switch-tui`,
-`encs-switch-api` and `encs-switch-vnet` into `/usr/local/sbin`, enables the
+`encs-switch-api`, `encs-switch-vnet` and `encs-router-vm` into `/usr/local/sbin`, enables the
 config-replay unit, and pings the switch to confirm.
 
 Then it **offers** to create `swbr0`, the bridge that puts VM traffic on the 8
@@ -444,7 +444,7 @@ and the table says which one applies.
 | Port description, speed, duplex, flow control | Ports view, `ENTER` | **data plane** (speed + duplex forced on a live link) |
 | VLAN create/delete/rename | VLANs view, `n` / `d` / `N` | **on hardware** |
 | VLAN port membership | VLANs view, `ENTER` — access, trunk or general | **data plane** (isolation measured) |
-| VM networks — bridge on the backplane, jack per VLAN | `TAB` → vnet, or `encs-switch-vnet` | **on hardware** (bridge built and `GE1/0` moved to a tagged VLAN on a live 5412; no VM traffic pushed through it yet) |
+| VM networks — bridge on the backplane, jack per VLAN | `TAB` → vnet, or `encs-switch-vnet` | **on hardware** (bridge, tagged VLAN, uplink and router VM, with traffic, on a live 5412) |
 | PoE on/off | PoE view, `space` | **data plane** (two PDs, 7.5 W) |
 | PoE per-port power limit | PoE view, `ENTER` | **data plane** (enforced at classification) |
 | Port mirroring (local SPAN) | `TAB` → mirror | **data plane** (copies counted) |
@@ -662,51 +662,121 @@ device -> GE1/0 -> switch -> 10G backplane -> swbr0 -> GE0/0 -> your network
   can be set at a time.
 - `init` keeps the uplink when it is run again. `teardown` removes it.
 
-NFVIS used `GE0-0` for this too, but on a separate bridge (`wan-br`), so
-nothing got from the front ports to the outside without a router VM in between.
-Joining the two directly is simpler, and right when your network already has a
-router.
+NFVIS used `GE0-0` too, but never joined it to the front ports: a router VM sat
+in between. That is the other mode, below. Joining the two directly is simpler,
+and right when your network already has a router.
 
-### Your own router
+### No router, or a router VM
 
-You only need this to put something *between* the front ports and your network:
-an isolated network for cameras or guests, a VPN, traffic rules. Cisco sold
-router and firewall VMs for that job; any router that runs in a VM will do. It
-needs two network cards:
+There are two ways to run the box, and one command switches between them:
+
+```
+no router    device -> GE1/x -> switch -> GE0/0 -> your network
+router VM    device -> GE1/x -> switch -> ENCS-OpenWRT -> GE0/0 -> your network or modem
+```
+
+| | No router | Router VM (as NFVIS did it) |
+|---|---|---|
+| PoE, VLANs, port settings | `encs-switch-tui` | `encs-switch-tui` |
+| Addresses, firewall, internet for `GE1/x` | your own router | the VM, on its own web page |
+| `GE0/0` or `GE0/1` | uplink of the switch | belongs to the router alone |
+| Good for | a home or office that has a router | a separate network, or the box as your router |
+
+```sh
+encs-switch-vnet router               # which mode this is, and what has GE0/x
+encs-switch-vnet router on            # shows what it would do, changes nothing
+encs-switch-vnet router on --yes
+encs-switch-vnet router off --yes     # back again; the VM and its settings are kept
+encs-switch-vnet router delete --yes  # only after off
+```
+
+or `R` in the TUI's **vnet** view, which asks a few questions the first time.
+Unlike the other changes there, this one goes live at once. It takes about half
+a minute, or up to two when `GE0/x` gets no address, and the front ports lose
+their link for a few seconds so that devices ask for a new address. If a step
+fails, the old network settings go back and it says so.
+
+The first `on` makes the VM: OpenWrt, 256 MB of memory, 1 GB of disk, called
+`ENCS-OpenWRT`. It downloads the official image, checks it, and prints a random
+password **once** — write it down. Choose more with options, which count only
+when the VM is made:
+
+| Option | |
+|---|---|
+| `--lan 10.54.0.1/24` | its address for the devices behind it. This is the default, picked because home routers rarely use it |
+| `--manage-from 192.168.1.0/24` | open its web page and SSH from your own network too |
+| `--isolate` | devices behind it get internet, but cannot reach your network |
+| `--wan GE0/1` | give it the other port. This one works at any time |
+
+It becomes VM 910, or the next free number, on `local-lvm`, or else the first
+storage that takes VM disks. To choose those, its name or extra packages, run
+`encs-router-vm create` first; `encs-router-vm` alone lists the options.
+
+**Reaching it.** From a device on `GE1/x`, open `https://10.54.0.1`. From your
+own network use its `GE0/x` address, which `encs-switch-vnet router` shows, and
+only if you allowed that with `--manage-from`. Your network cannot open
+`10.54.0.1` itself unless your router has a static route for `10.54.0.0/24` to
+that address. `qm terminal 910` always works, `Ctrl+O` leaves it.
+
+- **Never cable a `GE1/x` port to your own network while the router is on.** It
+  hands out addresses on those ports, and would do so for your whole network.
+  `router on` looks for your router behind the front ports and refuses, but it
+  cannot see a cable you plug in later.
+- **Going back to no router with a modem on `GE0/x`** would put every device on
+  the internet with no firewall. Use `router off --no-uplink`, or `x` after `R`.
+- **The two cannot be on at once.** `uplink` refuses while the router is on, and
+  Proxmox cannot start the VM in the other mode.
+- **The VM's notes hold a line the tools find it by**, `encs-openwrt-router`.
+  Keep it there, and remove it from a clone: with two, they refuse to guess.
+- **Back the VM up while the router is on.** In the other mode Proxmox reports
+  `bridge 'wanbr0' does not exist` and skips it, for the same reason that it
+  cannot start it.
+- Front ports in a VLAN other than 1 are not behind the router, and have no way
+  out of their own.
+- If the router goes straight to a modem, your internet goes down whenever this
+  machine does.
+
+Tested on an ENCS 5412: both directions, DHCP and internet for a device on
+`GE1/7`, and a restart of the VM. Not tested: a modem on `GE0/x`.
+
+### Another router
+
+Cisco sold several router and firewall VMs for this job, and any router that
+runs in a VM will do. `router on` only knows the one it makes; for another you
+do the steps by hand. It needs two network cards:
 
 | Router side | Attach to | Reaches |
 |---|---|---|
-| WAN | `bridge=swbr0`, no tag | your network, through the uplink |
-| LAN | `bridge=swbr0,tag=100` | the jacks you put in VLAN 100 |
+| LAN (`net0`) | `bridge=swbr0,tag=1` | every front port in VLAN 1 |
+| WAN (`net1`) | a bridge of your own on `GE0/x`, not `swbr0` | your network or modem |
+
+Run `encs-switch-vnet uplink none --yes --reload` **first**, then make that
+bridge in the Proxmox GUI, and start the router last. With an uplink in place
+its DHCP server would be on your network.
+
+Without `tag=1` the card also gets every other VLAN, including the one that
+manages the switch with its default password.
+
+To put only some ports behind a router and leave the rest on the uplink, give
+those a VLAN. The router then goes between two VLANs of `swbr0`:
 
 ```sh
 encs-switch-vnet add 100 --ports gi6,gi7 --name private --fix-backplane
-qm set 910 --net0 virtio,bridge=swbr0 --net1 virtio,bridge=swbr0,tag=100
+qm set 920 --net0 virtio,bridge=swbr0,tag=100 --net1 virtio,bridge=swbr0,tag=1
 encs-switch-vnet startup --fix        # start it after the switch
 ```
 
-Turn on DHCP on the router's LAN side, using a different address range from
-your own network. `GE1/6` and `GE1/7` are now behind it, and the other jacks are
-unchanged.
+Here only the VLAN keeps the two sides apart: a port moved back to VLAN 1 is
+past the router.
 
 | | Good for | Memory |
 |---|---|---|
-| **OpenWrt** | small and scriptable: firewall, NAT, WireGuard, web interface | a few hundred MB is plenty |
+| **OpenWrt** | small and scriptable: firewall, NAT, WireGuard, web interface | 256 MB is plenty |
 | **OPNsense** | a full firewall with attack detection, all from a web interface | 3 GB minimum, 4 GB for everything |
 | **VyOS** | Command line, heavy routing; the stable release needs a subscription | 1–2 GB |
 
-OpenWrt can come up already configured: scripts in `/etc/uci-defaults` run once
-at first boot. For comparison, Cisco's ISRv asks for 4 to 16 GB.
-
-PoE, VLANs and port settings stay in `encs-switch-tui` whichever you choose. It
-was the same under NFVIS: the router VM never controlled the switch. None of
-these routers has been tested on this hardware by this project.
-
-**Using it as your only router** — modem straight into the box — needs a
-different layout, because anything on `swbr0` without a tag would be exposed to
-the internet. Set `uplink none`, make a separate Proxmox bridge on that `GE0/x`
-port, and attach only the router's WAN card to it. Your internet then goes down
-whenever this machine does.
+For comparison, Cisco's ISRv asks for 4 to 16 GB. Of these, this project has
+tested only OpenWrt.
 
 ### Boot ordering
 
@@ -791,14 +861,14 @@ curl -fsSLO https://github.com/foureight84/encs5400-almalinux/releases/download/
 sha256sum -c SHA256SUMS --ignore-missing     # must print OK
 tar xzf encs-host-$V.tar.gz && cd encs-host-$V
 
-install -m 0755 encs-switch-tui encs-switch-api /usr/local/sbin/
-install -m 0644 encs-switch-replay.service /etc/systemd/system/
+install -m 0755 encs-switch-tui encs-switch-api encs-switch-vnet encs-router-vm /usr/local/sbin/
+install -m 0644 encs-switch-replay.service encs-switch-startup.service /etc/systemd/system/
 systemctl daemon-reload
+systemctl enable encs-switch-replay encs-switch-startup
 encs-switch-tui --version
 ```
 
-The tarball's `MANIFEST` lists every file and its destination, so that install
-loop is just those five lines spelled out.
+The tarball's `MANIFEST` lists every file and its destination.
 
 *From a git checkout* — no release needed, and this is the right path if you
 are running your own modifications:
@@ -812,11 +882,13 @@ ssh root@<proxmox> 'bash /root/encs-host/install.sh'
 `install.sh` is idempotent — it reinstalls the tools and skips the VLAN and
 network config that is already in place.
 
-*Copying just the one file* is also perfectly fine — the TUI is a single
-self-contained Python script with no dependencies beyond the standard library:
+*Copying files by hand* works too. They are plain scripts with no dependencies
+beyond the standard library, but copy all four: they call each other, and a mix
+of versions is not tested.
 
 ```sh
-scp payload/opt/encs-host/encs-switch-tui root@<proxmox>:/usr/local/sbin/
+cd payload/opt/encs-host
+scp encs-switch-tui encs-switch-api encs-switch-vnet encs-router-vm root@<proxmox>:/usr/local/sbin/
 ```
 
 Nothing here restarts the bootstrap VM or touches the ASIC, so updating the
@@ -1233,6 +1305,7 @@ scripts/
   66-test-esxi.py             offline tests for the ESXi bundle (fake esxcli)
   67-igb-copper-sfp.sh        stopgap igb driver for copper SFPs in GE0/x (Proxmox)
   68-test-igb-copper-sfp.sh   offline tests for it
+  71-test-router-vm.sh        offline tests for encs-router-vm
   release.sh                  package + publish the host tools and this build tree to GitHub
 kickstart/ks-encs.cfg         the kickstart, heavily commented
 payload/                      our code, installed into the image
@@ -1246,6 +1319,7 @@ payload/                      our code, installed into the image
     encs-switch-tui                        curses UI, built-in manual
     encs-switch-api                        low-level XML API client
     encs-switch-vnet                       VM <-> front-port networks
+    encs-router-vm                         makes the OpenWrt router VM
     encs-switch-replay.service             cold-boot config replay
 docs/
   FINDINGS.md                 the full reverse-engineering writeup

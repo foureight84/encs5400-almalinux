@@ -235,9 +235,16 @@ Membership is a property of the **port**, written to `VLANInterfaceISList`:
 | `switchportModeAdmin` | |
 |---|---|
 | `10` | general — mix of tagged and untagged, PVID for ingress |
-| `11` | access — single untagged VLAN, from `generalPVID` |
-| `12` | trunk — tagged members plus a native VLAN |
+| `11` | access — single untagged VLAN, from `accessPVID` |
+| `12` | trunk — `trunkMemberVLANs` plus `trunkNativeVID` |
 | `13` / `15` | private-vlan / customer |
+
+> **Saved with 0.2.5-rc3 or older?** Those versions left out `accessPVID` and the
+> trunk fields, so access and trunk ports came back in VLAN 1 after a power-off.
+> Update, **check in the VLANs view that each port is in the right VLAN**, correct
+> it if not, and only then save. If the power was off in the meantime, the switch
+> has the wrong VLANs now, and saving would keep them. `encs-switch-vnet status`
+> says whether your saved file is one of those.
 
 `generalTaggedVLANs` and `generalUntaggedVLANs` take a comma/range list
 (`100,200-204`). The read-back view is `VLANInterfaceMembershipTable`, which
