@@ -1039,8 +1039,8 @@ cable one jack of the pair: which one wins with both connected is untested.
 link when plugged into a running system, but it did not come back after a power
 cycle, twice out of two. The stock `igb` driver gets stuck switching between
 copper and fibre ([why](docs/FINDINGS.md)), and the RJ45 jack stays dark too
-until you take the module out. Fibre modules take a different path
-in the driver and should be fine, but none has been tested.
+until you take the module out. **A fibre module works:** a 10G-SR one links at
+1G, including after a full power-off.
 
 To give the front ports a way out through one of these, see
 [An uplink for the front ports](#an-uplink-for-the-front-ports).

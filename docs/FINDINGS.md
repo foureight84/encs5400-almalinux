@@ -531,16 +531,34 @@ The mainline source (v7.0) explains the loop. While media auto-select is on:
 
 If the EEPROM cannot be read or makes no sense, the driver falls back to serdes, which links. That
 fits the times it worked: the module had just been plugged in, and its EEPROM later read as `ff` or
-garbage in two of the three. The same code sets SX and LX modules to serdes, so a fibre module
-should not loop; that is from reading the source, none was tested. `dmesg | grep -c MAS` shows
-whether a port is doing this.
+garbage in two of the three. The same code sets SX and LX modules to serdes.
+
+**A fibre module works**, tested in `GE0/0` against a MikroTik: a Mellanox `MFM1T02A-SR`, which is a
+10GBASE-SR module, linked at 1000/Full. Its EEPROM names no 1G type, so it takes the serdes fallback
+above. Five driver restarts (`unbind`/`bind` of `0000:02:00.0`) linked in 0.11 s each with no media
+change, and 21500 pings of 1400 to 1472 bytes had no loss and no errors. It also linked 0.14 s
+after being brought up following a real AC power cycle, as did the `GE0/1` RJ45 on its own in the same
+start. A true 1000BASE-SX/LX module is untested.
+
+`dmesg | grep -c MAS` shows whether a port is stuck in this loop.
 
 It takes the RJ45 down with it: with a cable in the jack and that module still in the cage, the loop
 went on and the jack stayed dark. Once the module was out, `igb` logged `MAS: changing media to
-copper` 8 s later and the jack linked at 1000/Full 3 s after that. So do not leave an
-unused one in the cage. Linux master (checked 2026-12-31) has the same three functions unchanged, so a newer kernel does
-not fix it. Likely fix, neither built nor tested: in `igb_set_sfp_media_type_82575`, keep the media
-type at internal_serdes for a 1000BASE-T module when media auto-select is on.
+copper` 8 s later and the jack linked at 1000/Full 3 s after that. So do not leave an unused one in
+the cage. Linux master (checked 2026-12-31) has the same three functions unchanged, so a newer kernel
+does not fix it.
+
+**The fix is to leave the module alone, in two places in `igb_main.c`.** At start the driver puts a
+1000BASE-T module into SGMII mode (`igb_phy_hw_reset_sgmii_82575`, register 0x1B), so forcing the
+port to serdes stops the loop but does not link: the two ends then speak different modes. That was
+built and tried. What works is staying in SGMII: `igb_check_swap_media` must not swap away from a
+plugged copper SFP, and `igb_watchdog_task` must not "force link down if we have fiber to swap to"
+for one. With both changed, the same FS module linked on every driver start, 6 of 6 in `GE0/0`
+(2.3 s) and 3 of 3 in `GE0/1` (2.8 s), with no media change; 20500 pings through it had no loss. The
+RJ45 jacks and the fibre module still work with the patch, and pulling the SFP hands the port back to
+the jack in about 20 s. After one real AC power cycle with the patch loaded before networking, the
+module in `GE0/1` linked 13 s into the boot, untouched, where the stock driver had failed twice. It
+was a test build for one kernel and is not shipped.
 
 What is not known is why the first test failed. It was on kernel 6.8.12-41-pve; it may be the
 kernel, or the port may have been read while administratively down, which looks identical to a dead
