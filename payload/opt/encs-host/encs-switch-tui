@@ -2417,7 +2417,8 @@ uplink, every jack in VLAN 1 - and every VM on swbr0 with no tag - is on the
 network that port is cabled to, and gets its address there. Jacks and VMs in
 any other VLAN stay separate, and VMs attach exactly as before.
 
-  * RJ45 or SFP, whichever has the cable: the pair is one port.
+  * RJ45 or SFP, never both: the pair is one port. No copper (RJ45) SFP -
+    it fails at power-on and keeps the RJ45 jack dark while it is in.
   * Only VLAN 1 goes out. The switch's management VLAN does not.
   * NEVER cable a GE1/x jack to that same network as well. That is a loop,
     and spanning tree is off by default.

@@ -514,7 +514,33 @@ The port changed over with no command and stayed in `swbr0`. The PoE device on `
 reachable through it: 400 of 400 1400-byte pings returned, no rx/tx/CRC errors. Moving
 the cable and module to the `GE0/1` cage and running `encs-switch-vnet uplink GE0/1` gave the same
 result: 1000/Full, 400 of 400, no errors. `ethtool -m` read all `ff` in the `GE0/0` cage and real
-module data in `GE0/1`; the link did not depend on it. A port with both jacks cabled is untested.
+module data in `GE0/1`; the link did not depend on it. A port with both jacks cabled at once is untested.
+
+**A copper (RJ45) SFP does not survive a power cycle.** Two cold starts with that module, an FS
+`SFP-GB-GE-T` (1000BASE-T), left in `GE0/1`: no link either time. `igb` logs `MAS: changing media to
+fiber/serdes` and resets the adapter about 1.4 times a second without end (2985 times in 36 min).
+Never `to copper`. Reseating was ruled out: the second start was from a linked, untouched state.
+`ip link set nic3 down` and `up` does not help. Pulling the module and putting it back did, once.
+
+The mainline source (v7.0) explains the loop. While media auto-select is on:
+
+1. `igb_check_swap_media`: media is "copper" and there is no link, so switch to serdes and reset.
+2. The reset runs `igb_set_sfp_media_type_82575`, which reads the module's EEPROM. 1000BASE-T there
+   sets the media type to **copper**.
+3. Back to 1.
+
+If the EEPROM cannot be read or makes no sense, the driver falls back to serdes, which links. That
+fits the times it worked: the module had just been plugged in, and its EEPROM later read as `ff` or
+garbage in two of the three. The same code sets SX and LX modules to serdes, so a fibre module
+should not loop; that is from reading the source, none was tested. `dmesg | grep -c MAS` shows
+whether a port is doing this.
+
+It takes the RJ45 down with it: with a cable in the jack and that module still in the cage, the loop
+went on and the jack stayed dark. Once the module was out, `igb` logged `MAS: changing media to
+copper` 8 s later and the jack linked at 1000/Full 3 s after that. So do not leave an
+unused one in the cage. Linux master (checked 2026-12-31) has the same three functions unchanged, so a newer kernel does
+not fix it. Likely fix, neither built nor tested: in `igb_set_sfp_media_type_82575`, keep the media
+type at internal_serdes for a 1000BASE-T module when media auto-select is on.
 
 What is not known is why the first test failed. It was on kernel 6.8.12-41-pve; it may be the
 kernel, or the port may have been read while administratively down, which looks identical to a dead

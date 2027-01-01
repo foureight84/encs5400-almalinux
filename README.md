@@ -1030,10 +1030,17 @@ An earlier version of this page said the RJ45 side never links. That was
 measured on Proxmox 8.4 (kernel 6.8.12-41-pve) and has not been repeated there,
 so if yours stays dark on an older kernel, use an SFP.
 
-The **SFP side works too**, tested with a 1G module in each port as the uplink.
+The **SFP side carries traffic too**, tested with a 1G copper module in each port.
 Moving from the RJ45 to the SFP needs no setting: the port changes over by
 itself (`MAS: changing media to fiber/serdes`). Use a 1G module, not 10G, and
 cable one jack of the pair: which one wins with both connected is untested.
+
+**Do not use a copper (RJ45) SFP here; use the RJ45 jack next to it.** It can
+link when plugged into a running system, but it did not come back after a power
+cycle, twice out of two. The stock `igb` driver gets stuck switching between
+copper and fibre ([why](docs/FINDINGS.md)), and the RJ45 jack stays dark too
+until you take the module out. Fibre modules take a different path
+in the driver and should be fine, but none has been tested.
 
 To give the front ports a way out through one of these, see
 [An uplink for the front ports](#an-uplink-for-the-front-ports).
