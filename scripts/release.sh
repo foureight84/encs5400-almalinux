@@ -47,6 +47,8 @@ command -v gh >/dev/null 2>&1 || warn "gh not installed - can build but not publ
 python3 -m py_compile "$TUI" || die "encs-switch-tui does not compile"
 python3 -m py_compile "$BUNDLE/encs-switch-vnet" \
     || die "encs-switch-vnet does not compile"
+python3 -m py_compile "$BUNDLE/encs-link-watch" \
+    || die "encs-link-watch does not compile"
 bash -n "$BUNDLE/install.sh" || die "install.sh is not valid bash"
 bash -n "$BUNDLE/encs-router-vm" || die "encs-router-vm is not valid bash"
 bash -n "$BUNDLE/encs-switch-api" || die "encs-switch-api is not valid bash"
@@ -62,6 +64,9 @@ say "Running the offline test suite"
 python3 "$HERE/60-test-tui.py" || die "offline tests failed - not releasing"
 python3 "$HERE/64-test-vnet.py" || die "vnet tests failed - not releasing"
 bash "$HERE/71-test-router-vm.sh" || die "router VM tests failed - not releasing"
+python3 "$HERE/72-test-link-watch.py" || die "link watch tests failed - not releasing"
+python3 "$HERE/73-test-wan2.py" || die "dual WAN tests failed - not releasing"
+python3 "$HERE/74-test-neighbors.py" || die "neighbor tests failed - not releasing"
 bash "$HERE/68-test-igb-copper-sfp.sh" || die "copper SFP script tests failed - not releasing"
 
 if git -C "$ROOT" rev-parse "$TAG" >/dev/null 2>&1; then
@@ -77,9 +82,11 @@ install -m 0755 "$BUNDLE/encs-switch-tui"           "$STAGE/"
 install -m 0755 "$BUNDLE/encs-switch-api"           "$STAGE/"
 install -m 0755 "$BUNDLE/encs-switch-vnet"          "$STAGE/"
 install -m 0755 "$BUNDLE/encs-router-vm"            "$STAGE/"
+install -m 0755 "$BUNDLE/encs-link-watch"           "$STAGE/"
 install -m 0755 "$BUNDLE/install.sh"                "$STAGE/"
 install -m 0644 "$BUNDLE/encs-switch-replay.service" "$STAGE/"
 install -m 0644 "$BUNDLE/encs-switch-startup.service" "$STAGE/"
+install -m 0644 "$BUNDLE/encs-link-watch.service"   "$STAGE/"
 install -m 0644 "$BUNDLE/README"                    "$STAGE/"
 
 # The MANIFEST is what --update obeys: mode, path in tarball, destination.
@@ -91,8 +98,10 @@ cat > "$STAGE/MANIFEST" <<'EOF'
 0755    encs-switch-api             /usr/local/sbin/encs-switch-api
 0755    encs-switch-vnet            /usr/local/sbin/encs-switch-vnet
 0755    encs-router-vm              /usr/local/sbin/encs-router-vm
+0755    encs-link-watch             /usr/local/sbin/encs-link-watch
 0644    encs-switch-replay.service  /etc/systemd/system/encs-switch-replay.service
 0644    encs-switch-startup.service /etc/systemd/system/encs-switch-startup.service
+0644    encs-link-watch.service     /etc/systemd/system/encs-link-watch.service
 0755    install.sh                  /opt/encs-host/install.sh
 0644    README                      /opt/encs-host/README
 EOF
@@ -201,7 +210,11 @@ hypervisor, as root:
     curl -fsSLO https://github.com/foureight84/encs5400-almalinux/releases/download/v\$V/SHA256SUMS
     sha256sum -c SHA256SUMS --ignore-missing     # must print OK
     tar xzf encs-host-\$V.tar.gz && cd encs-host-\$V
-    install -m 0755 encs-switch-tui encs-switch-api encs-switch-vnet encs-router-vm /usr/local/sbin/
+    install -m 0755 encs-switch-tui encs-switch-api encs-switch-vnet encs-router-vm encs-link-watch /usr/local/sbin/
+    install -m 0644 encs-switch-replay.service encs-switch-startup.service encs-link-watch.service /etc/systemd/system/
+    systemctl daemon-reload
+    systemctl enable encs-switch-replay encs-switch-startup
+    systemctl enable --now encs-link-watch
 
 Go back to the current release with \`encs-switch-tui --update --force\`."
 

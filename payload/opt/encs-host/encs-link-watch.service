@@ -1,0 +1,20 @@
+[Unit]
+# Mirror GE0/x physical cable state to the router VM's outside card(s) via
+# QEMU's QMP set_link command. Does nothing in no-router mode and never writes
+# to VM config files (link_down=1 there stays reserved for "router mode off").
+Description=Mirror ENCS GE0/x link state to the router VM
+After=pve-cluster.service network-online.target
+Wants=pve-cluster.service network-online.target
+ConditionPathExists=/usr/local/sbin/encs-link-watch
+ConditionPathIsDirectory=/etc/pve/qemu-server
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/encs-link-watch
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

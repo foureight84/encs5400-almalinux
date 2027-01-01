@@ -332,6 +332,7 @@ to get a switch forwarding and keep it that way across a power cycle.
 | Storm control | `/switch/interface/*/storm-control` | `StormControlTable` | `TAB` → storm |
 | Port mirroring, local SPAN | `/switch/monitor` | `SpanSourceTable`, `SpanDestinationTable` | `TAB` → mirror |
 | LLDP / CDP advertisement | `/switch/lldp` | `LLDPGlobalSetting`, `LLDPInterfaceList`, `CDPInterfaceList` | `TAB` → lldp |
+| LLDP / CDP neighbours | — | `LLDPMEDNeighborList`, `LLDPNeighborDot3List`, `CDPNeighborList` | `TAB` → neighbors (or `--neighbors [--redact]`; also listens on `GE0/x`) |
 | Private VLANs | — | `PrivateVLAN*` | `TAB` → pvlan |
 | MAC ACLs, rules, port bindings | `/switch/interface/*/service-acl` | `ACLList`, `ACEList`, `ACLBindingList` | `TAB` → acl |
 | QoS: mode, trust, port CoS, CoS→queue, policers | `/switch/qos`, `/switch/class-map` | `QoSSettingGlobalParam`, `CoSSetting`, `CoSToQueueMappingList`, `AggregatePolicerList` | `TAB` → qos |
@@ -358,7 +359,6 @@ information that is not in the extracted source:
 | Area | What is missing |
 |---|---|
 | IPv4 ACL rules | `switch-confd` only ever built MAC ACLs — the `<IPv4Parameters>` element names appear nowhere in it. MAC ACLs are complete. A guessed IPv4 rule would be accepted by the switch and never match, which is the worst possible failure. |
-| LLDP / CDP neighbours | `CDPNeighborList`, `LLDPMEDNeighborList` and `LLDPNeighborDot3List` exist, but have only been read empty, so their fields are unknown. |
 | Remote SPAN | Needs a reflector port and a remote VLAN (`sourceType` 4, `isReflector` 2). Local SPAN works. |
 | Port security | `InterfaceSecurityTable` templates exist but the mode/violation enums were not pinned down. |
 

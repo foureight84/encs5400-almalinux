@@ -31,9 +31,10 @@ install.sh will:
     (the VLAN iface CANNOT be called enp8s0f1np1.2363 — 16 chars exceeds the
     15-char IFNAMSIZ limit and ip link rejects it)
   * persist that to /etc/network/interfaces
-  * install encs-switch-tui, encs-switch-api, encs-switch-vnet and
-    encs-router-vm to /usr/local/sbin
-  * install and enable encs-switch-replay.service
+  * install encs-switch-tui, encs-switch-api, encs-switch-vnet,
+    encs-router-vm and encs-link-watch to /usr/local/sbin
+  * install and enable encs-switch-replay.service,
+    encs-switch-startup.service and encs-link-watch.service
   * verify the switch answers
   * OFFER to create swbr0 (see below) - it explains what changes and does
     nothing unless you answer yes. Skipped when stdin is not a terminal, or
@@ -168,9 +169,11 @@ CONTENTS
   encs-switch-api              low-level XML API client for scripting
   encs-switch-vnet             VM <-> front-port networks (bridge + VLAN)
   encs-router-vm               makes the router VM for 'router on' (OpenWrt)
+  encs-link-watch              mirrors GE0/x link state to the router VM
   encs-switch-replay.service   reapplies switch config after a cold boot
   encs-switch-startup.service  fixes the Marvell's hostpci address and guest
                                boot order before the guests start
+  encs-link-watch.service      runs encs-link-watch
 
 THE TWO THINGS TO REMEMBER
 --------------------------

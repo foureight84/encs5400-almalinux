@@ -1,0 +1,427 @@
+#!/usr/bin/env python3
+"""encs-link-watch - pass GE0/x cable state to the router VM's outside card.
+
+A QEMU virtual NIC keeps reporting its cable as "up" when the physical port
+behind its bridge loses link, so OpenWrt never notices that GE0/0 or GE0/1 was
+unplugged. This small daemon watches the physical NIC's carrier in sysfs and
+updates the matching VM card at runtime via QEMU's QMP `set_link` command.
+
+Rules:
+  - Never writes to the VM config file. `link_down=1` there means "router mode
+    is off" and stays reserved for encs-switch-vnet.
+  - Does nothing in no-router mode, when a WAN bridge lacks our marker comment,
+    when more than one router VM is running, or when a WAN bridge holds more
+    than one physical port or has duplicate stanzas.
+  - Never touches net0 (the switch / front-ports side) or any NIC that has
+    link_down=1 in the VM config.
+  - Recovers automatically after a service restart, missed event, or VM
+    restart (keys state by VM PID and reconciles periodically).
+
+    encs-link-watch           run the watcher loop (for systemd)
+    encs-link-watch --once    run one sync pass and exit
+    encs-link-watch --status  show detected mappings and carriers, change nothing
+
+Stdlib only.
+"""
+import argparse
+import glob
+import json
+import os
+import re
+import signal
+import socket
+import sys
+import time
+
+IFACES = os.environ.get("ENCS_IFACES", "/etc/network/interfaces")
+VMCONF = os.environ.get("ENCS_VMCONF", "/etc/pve/qemu-server")
+RUN_DIR = os.environ.get("ENCS_RUN_DIR", "/run/qemu-server")
+NET_DIR = os.environ.get("ENCS_NET_DIR", "/sys/class/net")
+SW_BRIDGE = os.environ.get("ENCS_BRIDGE", "swbr0")
+WAN_BRIDGE_ENV = os.environ.get("ENCS_WAN_BRIDGE", "wanbr0")
+
+ROUTER_MARK = "encs-openwrt-router"
+WAN_MARKER = "Changed by encs-switch-vnet router"
+WAN_BRIDGE_RE = re.compile(r"^wanbr\d+$")
+STARTER_RE = re.compile(
+    r"^\s*(?:auto|allow-\S+|iface|source|source-directory|mapping)\s"
+)
+IFF_UP = 0x1
+
+POLL_INTERVAL = 1.0
+RESYNC_INTERVAL = 60.0
+MAX_QMP_LINE = 65536
+MAX_QMP_EVENTS = 32
+MAX_BACKOFF = 30.0
+
+
+def _read(path):
+    try:
+        with open(path) as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def _vm_header(text):
+    """Lines of a Proxmox VM config before the first [section] header."""
+    out = []
+    for line in text.splitlines():
+        if line.startswith("["):
+            break
+        out.append(line)
+    return "\n".join(out)
+
+
+def parse_wan_bridges(text):
+    """Return [(bridge, phys_nic)] for managed router WAN bridges only.
+
+    A stanza qualifies only if:
+      - its name is wanbr<digits> (or ENCS_WAN_BRIDGE) and != SW_BRIDGE,
+      - the bridge name has only one iface stanza in the file,
+      - it carries encs-switch-vnet's router marker comment, and
+      - its bridge-ports line(s) name exactly one physical port (no
+        backslash continuations).
+    """
+    lines = text.splitlines()
+    counts = {}
+    parsed = []
+    i, n = 0, len(lines)
+    while i < n:
+        m = re.match(r"^\s*iface\s+(\S+)\s", lines[i])
+        if not m:
+            i += 1
+            continue
+        br = m.group(1)
+        counts[br] = counts.get(br, 0) + 1
+        j = i + 1
+        stanza = []
+        while j < n and not STARTER_RE.match(lines[j]):
+            stanza.append(lines[j])
+            j += 1
+        i = j
+        if br == SW_BRIDGE:
+            continue
+        if not (WAN_BRIDGE_RE.match(br) or br == WAN_BRIDGE_ENV):
+            continue
+        if not any(ln.lstrip().startswith("#") and WAN_MARKER in ln
+                   for ln in stanza):
+            continue
+        ports = []
+        bad = False
+        for ln in stanza:
+            if ln.lstrip().startswith("#"):
+                continue
+            code = ln.split("#", 1)[0]
+            pm = re.match(r"^\s*bridge[-_]ports\s+(.*)$", code)
+            if pm:
+                rhs = pm.group(1).strip()
+                if rhs.endswith("\\"):
+                    bad = True
+                    break
+                ports.extend(p for p in rhs.split() if p and p != "none")
+        if bad or len(ports) != 1:
+            continue
+        parsed.append((br, ports[0]))
+    return sorted((br, nic) for br, nic in parsed if counts.get(br) == 1)
+
+
+def parse_vm_net_lines(head):
+    """Return [(netN, bridge, opts_dict)] from VM config header (before '[')."""
+    out = []
+    for line in head.splitlines():
+        m = re.match(r"(net\d+):\s*(.+)$", line.strip())
+        if not m:
+            continue
+        opts = dict(kv.split("=", 1) for kv in m.group(2).split(",")
+                    if "=" in kv)
+        if "bridge" in opts:
+            out.append((m.group(1), opts["bridge"], opts))
+    return out
+
+
+def find_running_router(vmconf_dir=VMCONF, run_dir=RUN_DIR, pid_alive_fn=None):
+    """Return (vmid, pid, nets) for the single running marked router, or None."""
+    if pid_alive_fn is None:
+        pid_alive_fn = lambda pid: os.path.exists(f"/proc/{pid}")
+    found = []
+    for conf in sorted(glob.glob(os.path.join(vmconf_dir, "*.conf"))):
+        head = _vm_header(_read(conf))
+        if not re.search(rf"^#{ROUTER_MARK}\s*$", head, re.M):
+            continue
+        vmid = os.path.basename(conf)[:-5]
+        pid_text = _read(os.path.join(run_dir, f"{vmid}.pid")).strip()
+        try:
+            pid = int(pid_text)
+        except ValueError:
+            continue
+        if not pid_alive_fn(pid):
+            continue
+        found.append((vmid, pid, parse_vm_net_lines(head)))
+    return found[0] if len(found) == 1 else None
+
+
+def read_carrier(nic, net_dir=NET_DIR):
+    """True (link up), False (link down / admin down), or None (unknown/missing).
+
+    Refuses bridge devices (whose own carrier can be held up by a VM tap port).
+    Checks IFF_UP before reading carrier to avoid EINVAL on admin-down NICs
+    and to guard against any stale carrier=1.
+    """
+    base = os.path.join(net_dir, nic)
+    if not os.path.isdir(base) or os.path.isdir(os.path.join(base, "bridge")):
+        return None
+    flags_text = _read(os.path.join(base, "flags")).strip()
+    if flags_text:
+        try:
+            if not (int(flags_text, 16) & IFF_UP):
+                return False
+        except ValueError:
+            pass
+    try:
+        with open(os.path.join(base, "carrier")) as f:
+            val = f.read().strip()
+        if val == "1":
+            return True
+        if val == "0":
+            return False
+    except OSError:
+        return None
+    return None
+
+
+def _qmp_read_line(sock, buf, deadline):
+    """Read one newline-terminated line within deadline and MAX_QMP_LINE."""
+    while True:
+        idx = buf.find(b"\n")
+        if idx != -1:
+            line = bytes(buf[:idx + 1])
+            del buf[:idx + 1]
+            return line
+        if len(buf) >= MAX_QMP_LINE:
+            raise ValueError("QMP line too long")
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise socket.timeout("QMP deadline exceeded")
+        sock.settimeout(max(0.05, rem))
+        chunk = sock.recv(4096)
+        if not chunk:
+            raise OSError("QMP connection closed unexpectedly")
+        buf.extend(chunk)
+
+
+def _qmp_read_reply(sock, buf, deadline):
+    """Read JSON lines until a command reply (skipping bounded async events)."""
+    events = 0
+    while True:
+        raw = _qmp_read_line(sock, buf, deadline)
+        msg = json.loads(raw.decode("utf-8", errors="replace"))
+        if not isinstance(msg, dict):
+            raise ValueError("QMP reply is not a JSON object")
+        if "return" in msg or "error" in msg:
+            return msg
+        events += 1
+        if events > MAX_QMP_EVENTS:
+            raise ValueError("too many QMP events without reply")
+
+
+def _qmp_error_text(rep):
+    err = rep.get("error")
+    if isinstance(err, dict):
+        return str(err.get("desc") or err)
+    return str(err)
+
+
+def qmp_set_link(sock_path, name, up, timeout=3.0):
+    """Send QMP set_link to QEMU without altering the VM config.
+
+    Returns (True, None) on success, or (False, error_message).
+    """
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    deadline = time.monotonic() + timeout
+    buf = bytearray()
+    try:
+        sock.settimeout(max(0.05, timeout))
+        sock.connect(sock_path)
+        greet = _qmp_read_line(sock, buf, deadline)
+        msg = json.loads(greet.decode("utf-8", errors="replace"))
+        if not isinstance(msg, dict) or "QMP" not in msg:
+            return False, "unexpected QMP greeting"
+        sock.sendall(b'{"execute":"qmp_capabilities"}\n')
+        caps = _qmp_read_reply(sock, buf, deadline)
+        if "error" in caps:
+            return False, _qmp_error_text(caps)
+        cmd = json.dumps({
+            "execute": "set_link",
+            "arguments": {"name": name, "up": bool(up)},
+        }).encode("utf-8") + b"\n"
+        sock.sendall(cmd)
+        rep = _qmp_read_reply(sock, buf, deadline)
+        if "error" in rep:
+            return False, _qmp_error_text(rep)
+        return True, None
+    except (OSError, ValueError, TypeError) as e:
+        return False, str(e)
+    finally:
+        sock.close()
+
+
+class LinkWatcher:
+    def __init__(self, ifaces_path=IFACES, vmconf_dir=VMCONF, run_dir=RUN_DIR,
+                 net_dir=NET_DIR, set_link_fn=qmp_set_link, pid_alive_fn=None,
+                 resync_interval=RESYNC_INTERVAL, log_fn=None):
+        self.ifaces_path = ifaces_path
+        self.vmconf_dir = vmconf_dir
+        self.run_dir = run_dir
+        self.net_dir = net_dir
+        self.set_link_fn = set_link_fn
+        self.pid_alive_fn = pid_alive_fn
+        self.resync_interval = resync_interval
+        self.log_fn = log_fn or (lambda msg: print(msg, flush=True))
+        # {(vmid, pid, phys_nic, netname): (last_up, last_sync_time)}
+        self.state = {}
+        self.last_err = {}
+        # {(vmid, pid, phys_nic, netname): (failures, next_retry_time, last_want_up)}
+        self.backoff = {}
+
+    def targets(self):
+        """Return [(vmid, pid, bridge, phys_nic, netname)] to watch now."""
+        wans = parse_wan_bridges(_read(self.ifaces_path))
+        if not wans:
+            return []
+        router = find_running_router(
+            vmconf_dir=self.vmconf_dir,
+            run_dir=self.run_dir,
+            pid_alive_fn=self.pid_alive_fn,
+        )
+        if not router:
+            return []
+        vmid, pid, nets = router
+        by_bridge = {}
+        for netname, bridge, opts in nets:
+            by_bridge.setdefault(bridge, []).append((netname, opts))
+        out = []
+        for bridge, phys_nic in wans:
+            if bridge == SW_BRIDGE:
+                continue
+            matches = by_bridge.get(bridge, [])
+            if len(matches) != 1:
+                continue
+            netname, opts = matches[0]
+            # Never touch net0 (front-ports side) or a card held down in conf.
+            if netname == "net0" or opts.get("link_down") == "1":
+                continue
+            out.append((vmid, pid, bridge, phys_nic, netname))
+        return out
+
+    def sync_once(self, now=None):
+        """Inspect targets and push any needed set_link updates."""
+        if now is None:
+            now = time.monotonic()
+        active_targets = self.targets()
+        active_keys = set()
+        for vmid, pid, bridge, phys_nic, netname in active_targets:
+            key = (vmid, pid, phys_nic, netname)
+            active_keys.add(key)
+            up = read_carrier(phys_nic, net_dir=self.net_dir)
+            if up is None:
+                continue
+            prev = self.state.get(key)
+            if prev is not None:
+                last_up, last_ts = prev
+                if last_up == up and (now - last_ts) < self.resync_interval:
+                    self.backoff.pop(key, None)
+                    continue
+            bo = self.backoff.get(key)
+            if bo is not None:
+                _fails, next_try, last_want = bo
+                # Reset backoff immediately if the carrier itself changed.
+                if last_want == up and now < next_try:
+                    continue
+            sock_path = os.path.join(self.run_dir, f"{vmid}.qmp")
+            ok, err = self.set_link_fn(sock_path, netname, up)
+            if ok:
+                self.last_err.pop(key, None)
+                self.backoff.pop(key, None)
+                if prev is None or prev[0] != up:
+                    word = "up" if up else "down"
+                    self.log_fn(
+                        f"VM {vmid} {netname} ({bridge} <- {phys_nic}): "
+                        f"link {word}"
+                    )
+                self.state[key] = (up, now)
+            else:
+                fails = (bo[0] + 1) if (bo is not None and bo[2] == up) else 1
+                delay = min(MAX_BACKOFF, 2.0 * (2 ** min(fails - 1, 4)))
+                self.backoff[key] = (fails, now + delay, up)
+                if self.last_err.get(key) != err:
+                    self.last_err[key] = err
+                    self.log_fn(
+                        f"VM {vmid} {netname} ({phys_nic}): "
+                        f"set_link failed: {err}"
+                    )
+        for stale in set(self.state) | set(self.last_err) | set(self.backoff):
+            if stale not in active_keys:
+                self.state.pop(stale, None)
+                self.last_err.pop(stale, None)
+                self.backoff.pop(stale, None)
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        prog="encs-link-watch",
+        description="Mirror GE0/x physical link state to the router VM via QMP.",
+    )
+    ap.add_argument("--once", action="store_true",
+                    help="run a single sync pass and exit")
+    ap.add_argument("--status", action="store_true",
+                    help="print detected WAN bridges and link states")
+    ap.add_argument("--interval", type=float, default=POLL_INTERVAL,
+                    help=f"poll interval in seconds (default {POLL_INTERVAL})")
+    ap.add_argument("--resync", type=float, default=RESYNC_INTERVAL,
+                    help=f"periodic resync in seconds (default {RESYNC_INTERVAL})")
+    args = ap.parse_args()
+
+    watcher = LinkWatcher(resync_interval=max(1.0, args.resync))
+    if args.status:
+        wans = parse_wan_bridges(_read(IFACES))
+        targets = watcher.targets()
+        if not wans:
+            print("mode: no router (no managed WAN bridges)")
+            return 0
+        print("wan bridges:", ", ".join(f"{br}={nic}" for br, nic in wans))
+        if not targets:
+            print("targets: none (router VM stopped, unmarked, ambiguous, or link_down=1)")
+            return 0
+        for vmid, pid, bridge, phys_nic, netname in targets:
+            up = read_carrier(phys_nic)
+            state = {True: "up", False: "down"}.get(up, "unknown")
+            print(f"VM {vmid} (pid {pid}) {netname} <- {bridge} <- {phys_nic}: {state}")
+        return 0
+
+    if args.once:
+        watcher.sync_once()
+        return 0
+
+    stop = [False]
+
+    def _stop(_sig, _frame):
+        stop[0] = True
+
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+
+    interval = max(0.2, args.interval)
+    while not stop[0]:
+        try:
+            watcher.sync_once()
+        except Exception as e:
+            print(f"encs-link-watch: unexpected error: {e}", flush=True)
+        end = time.monotonic() + interval
+        while not stop[0] and time.monotonic() < end:
+            time.sleep(min(0.2, max(0.0, end - time.monotonic())))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

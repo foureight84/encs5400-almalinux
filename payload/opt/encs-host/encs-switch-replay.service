@@ -18,9 +18,10 @@ ConditionPathExistsGlob=/etc/encs-switch/*.xml
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-# Wait for the ASIC to finish bootstrapping. Cold start to "ROS ready!" is
-# about 60s, plus however long the bootstrap VM takes to boot first.
-ExecStartPre=/bin/bash -c 'for i in $(seq 1 60); do ping -c1 -W1 169.254.1.0 >/dev/null 2>&1 && exit 0; sleep 5; done; echo "switch never came up at 169.254.1.0" >&2; exit 1'
+# Wait for the ASIC's HTTPS API (not just ping, which answers earlier and
+# causes Connection refused on --apply). Cold start to "ROS ready!" is about
+# 60s, plus however long the bootstrap VM takes to boot first.
+ExecStartPre=/bin/bash -c 'ip="$${SW_IP:-169.254.1.0}"; for ((i=1; i<=60; i++)); do timeout 2 /bin/bash -c "exec 3<>/dev/tcp/$$ip/443" 2>/dev/null && exit 0; sleep 5; done; echo "switch HTTPS API never came up at $$ip:443" >&2; exit 1'
 ExecStart=/usr/local/sbin/encs-switch-tui --apply
 StandardOutput=journal
 StandardError=journal

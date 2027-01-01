@@ -16,6 +16,7 @@ You need the host tools 0.2.5-rc4 or newer, the `swbr0` bridge
 - [First login](#first-login)
 - [Getting to things](#getting-to-things)
 - [Go back to no router](#go-back-to-no-router)
+- [Second internet connection (backup WAN)](#second-internet-connection-backup-wan)
 - [Good to know](#good-to-know)
 - [OpenWrt version and upgrades](#openwrt-version-and-upgrades)
 - [When something is wrong](#when-something-is-wrong)
@@ -129,6 +130,47 @@ Press `R` in the same view:
 `n` and `x` stop the VM and keep it. The next time, `r` starts the same one with
 all its settings.
 
+## Second internet connection (backup WAN)
+
+The router VM can use **both** `GE0/0` (main) and `GE0/1` (backup), matching
+stock NFVIS (`wan-br` and `wan2-br`). Each port gets its own bridge (`wanbr0`
+and `wanbr1`) and its own card on the VM (`net1` and `net2`). The two ports are
+never joined into one bridge.
+
+- **Turn it on** on an existing router VM without resetting or deleting it:
+  - TUI: `TAB` → **VM networks** → `R` → `b` (backup WAN) → `GE0/1`
+  - Shell: `encs-switch-vnet router on --wan GE0/0 --wan2 GE0/1 --yes`
+- **Turn it off** and go back to one connection:
+  - TUI: `R` → `b` → `none`
+  - Shell: `encs-switch-vnet router on --wan2 none --yes`
+- **Make a new 2-WAN router from scratch:** `encs-router-vm create --wan2`
+
+**How failover works:**
+- **Cable unplug:** `encs-link-watch.service` watches the physical `GE0/0` and
+  `GE0/1` links and mirrors them onto the router VM via QEMU's `set_link`
+  (without changing `link_down=1` in the VM config). OpenWrt drops the dead
+  route immediately and uses the backup (`metric 20`). Measured on an ENCS 5412:
+  failover in **under 1 second**, failback in **2.1–6.7 seconds**.
+- **Dead provider behind a working link:** a small built-in service
+  (`/usr/sbin/encs-wan-check`) pings `1.1.1.1` and `8.8.8.8` over the main
+  connection (`wan`, `metric 10`). After two failed checks it raises `wan` to
+  `metric 30` so traffic moves to `wan2` (`metric 20`) without dropping the DHCP
+  lease, and restores `metric 10` after two good checks. No `mwan3` or
+  `iptables` packages are needed.
+
+**Good to know for dual WAN:**
+- **Use the RJ45 jacks on `GE0/0` and `GE0/1`.** Copper SFPs do not work there
+  without our stopgap driver.
+- **Different IP ranges required.** If both connections share a range (for
+  example both `192.168.1.0/24`), routing cannot tell them apart.
+  `encs-switch-vnet router` checks and warns.
+- **Going to no router** (`n`) puts only **one** port (`GE0/0` by default, or
+  `--uplink GE0/1`) into `swbr0`. Both ports are never joined together. The
+  backup card (`net2`) is kept unplugged so `router on` restores both
+  connections.
+- **Going back to 0.2.4 or older:** remove the second WAN first (`--wan2 none`),
+  then switch to no router (`router off --yes`).
+
 ## Good to know
 
 - **Never cable a `GE1/x` port to your own network while the router is on.** The
@@ -144,6 +186,7 @@ all its settings.
   yourself. That is on purpose: a router started by accident would hand out
   addresses on your own network.
 - **Switch to no router before you install an older version of these tools.**
+  If you added a second connection (`GE0/1`), remove it first (`--wan2 none`).
   Versions before 0.2.5 do not know this mode. See [Going back to an older
   version](../README.md#going-back-to-an-older-version).
 - **Keep the line `encs-openwrt-router` in the VM's notes.** The tools find the
@@ -221,7 +264,9 @@ Options for `router on`. All but `--wan` count only when the VM is made:
 | `--lan 10.54.0.1/24` | its address for the devices behind it |
 | `--manage-from 192.168.1.0/24` | open its web page and SSH from there. Without it, only from behind the router |
 | `--isolate` | devices behind it get internet, but cannot reach private addresses |
-| `--wan GE0/1` | which port it gets. Works at any time |
+| `--wan GE0/1` | which main port it gets. Works at any time |
+| `--wan2 GE0/1` | add a backup port (`wanbr1` / `net2`), or `none` to remove it |
+| `--uplink GE0/1` | for `router off`: which port joins `swbr0` when both are in use |
 
 It becomes VM 910 or the next free number, on `local-lvm` or else the first
 storage that takes VM disks. To choose that, its name or extra OpenWrt packages,

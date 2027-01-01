@@ -831,10 +831,11 @@ curl -fsSLO https://github.com/foureight84/encs5400-almalinux/releases/download/
 sha256sum -c SHA256SUMS --ignore-missing     # must print OK
 tar xzf encs-host-$V.tar.gz && cd encs-host-$V
 
-install -m 0755 encs-switch-tui encs-switch-api encs-switch-vnet encs-router-vm /usr/local/sbin/
-install -m 0644 encs-switch-replay.service encs-switch-startup.service /etc/systemd/system/
+install -m 0755 encs-switch-tui encs-switch-api encs-switch-vnet encs-router-vm encs-link-watch /usr/local/sbin/
+install -m 0644 encs-switch-replay.service encs-switch-startup.service encs-link-watch.service /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable encs-switch-replay encs-switch-startup
+systemctl enable --now encs-link-watch
 encs-switch-tui --version
 ```
 
@@ -853,12 +854,12 @@ ssh root@<proxmox> 'bash /root/encs-host/install.sh'
 network config that is already in place.
 
 *Copying files by hand* works too. They are plain scripts with no dependencies
-beyond the standard library, but copy all four: they call each other, and a mix
+beyond the standard library, but copy all five: they call each other, and a mix
 of versions is not tested.
 
 ```sh
 cd payload/opt/encs-host
-scp encs-switch-tui encs-switch-api encs-switch-vnet encs-router-vm root@<proxmox>:/usr/local/sbin/
+scp encs-switch-tui encs-switch-api encs-switch-vnet encs-router-vm encs-link-watch root@<proxmox>:/usr/local/sbin/
 ```
 
 Nothing here restarts the bootstrap VM or touches the ASIC, so updating the
@@ -868,13 +869,17 @@ quit and relaunch it.
 ### Going back to an older version
 
 > **0.2.5 makes changes that older versions do not know.** Before you install
-> 0.2.4 or older, undo these two first, with the 0.2.5 tools:
+> 0.2.4 or older, undo these first, with the 0.2.5 tools:
 >
-> 1. **Router VM on?** Switch back to no router: `R` in the vnet view, or
+> 1. **Second internet connection (`GE0/1`) on?** Remove it first: `R` then
+>    `b` → `none` in the vnet view, or
+>    `encs-switch-vnet router on --wan2 none --yes`. This removes `wanbr1` and
+>    `net2`, keeping the router VM and its settings.
+> 2. **Router VM on?** Switch back to no router: `R` in the vnet view, or
 >    `encs-switch-vnet router off --yes`. The VM is kept. An older version
 >    does not know this mode, and its `init` would take `GE0/x` away from the
 >    router.
-> 2. **`GE0/0` or `GE0/1` set as uplink?** Remove it:
+> 3. **`GE0/0` or `GE0/1` set as uplink?** Remove it:
 >    `encs-switch-vnet uplink none --yes --reload`. After that the
 >    front ports have no way out through `GE0/x`.
 
@@ -1307,7 +1312,10 @@ payload/                      our code, installed into the image
     encs-switch-api                        low-level XML API client
     encs-switch-vnet                       VM <-> front-port networks
     encs-router-vm                         makes the OpenWrt router VM
+    encs-link-watch                        mirrors GE0/x link state to the router VM
     encs-switch-replay.service             cold-boot config replay
+    encs-switch-startup.service            boot ordering for guests on swbr0
+    encs-link-watch.service                runs encs-link-watch
 docs/
   FINDINGS.md                 the full reverse-engineering writeup
   CONFIG.md                   the /etc/encs-switch/*.xml files, field by field

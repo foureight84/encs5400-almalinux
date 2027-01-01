@@ -110,18 +110,21 @@ fi   # SKIP_NET
 # --- tools -----------------------------------------------------------------
 say "Installing switch tools"
 HERE="$(cd "$(dirname "$0")" && pwd)"
-for t in encs-switch-api encs-switch-tui encs-switch-vnet encs-router-vm; do
+for t in encs-switch-api encs-switch-tui encs-switch-vnet encs-router-vm encs-link-watch; do
     if [ -f "$HERE/$t" ]; then
         install -m 0755 "$HERE/$t" /usr/local/sbin/
         echo "  /usr/local/sbin/$t"
     fi
 done
-for unit in encs-switch-replay encs-switch-startup; do
+for unit in encs-switch-replay encs-switch-startup encs-link-watch; do
     [ -f "$HERE/$unit.service" ] || continue
     install -m 0644 "$HERE/$unit.service" /etc/systemd/system/
     mkdir -p /etc/encs-switch
     systemctl daemon-reload
     systemctl enable "$unit.service" >/dev/null 2>&1 || true
+    if [ "$unit" = "encs-link-watch" ]; then
+        systemctl restart "$unit.service" >/dev/null 2>&1 || true
+    fi
     echo "  $unit.service enabled"
 done
 

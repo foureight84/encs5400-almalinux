@@ -43,6 +43,7 @@ Non-interactive:
     encs-switch-tui --save     capture running config to SW_CFG_DIR
     encs-switch-tui --apply    replay SW_CFG_DIR (used by encs-switch-replay)
     encs-switch-tui --status   one-line health check, exit 0/1
+    encs-switch-tui --neighbors  list LLDP/CDP neighbours (--redact to hide IDs)
     encs-switch-tui --version  print the version and exit
     encs-switch-tui --check-update   ask GitHub whether a newer release exists
     encs-switch-tui --update   install the latest release (needs root)
@@ -55,7 +56,9 @@ import json
 import os
 import re
 import shutil
+import socket
 import ssl
+import struct
 import subprocess
 import sys
 import tarfile
@@ -74,7 +77,7 @@ CFG_DIR = os.environ.get("SW_CFG_DIR", "/etc/encs-switch")
 
 # Single source of truth for the version. scripts/release.sh reads this line
 # to name the tag and the tarball, so keep the literal on one line.
-VERSION = "0.2.5-rc5"
+VERSION = "0.2.5-rc6"
 
 # Where --update looks. Override for a fork or a test repo.
 GITHUB_REPO = os.environ.get("ENCS_REPO", "foureight84/encs5400-almalinux")
@@ -1091,6 +1094,52 @@ class Switch:
     def set_cdp_port(self, ifname, on):
         return self.post(entry_doc("CDPInterfaceList", {
             "interfaceName": ifname, "enbl": "1" if on else "2"}))
+
+    _BAD_XML_RE = re.compile(
+        r"&#(?:0*(?:[0-8]|1[12]|1[4-9]|2[0-9]|3[01])"
+        r"|x0*(?:[0-8bBcCeEfF]|1[0-9a-fA-F]));"
+        r"|[\x00-\x08\x0b\x0c\x0e-\x1f]"
+    )
+
+    def _read_neighbor_table(self, table, entry_tag, addr_xpath=None):
+        body = self._BAD_XML_RE.sub("", self.get(table) or "")
+        try:
+            root = ET.fromstring(body)
+        except ET.ParseError:
+            return []
+        sec = root.find(f".//{table}")
+        if sec is None:
+            return []
+        rows = []
+        for entry in sec.iter(entry_tag):
+            row = {c.tag: (c.text or "").strip() for c in entry if len(c) == 0}
+            if addr_xpath:
+                addrs = []
+                raw_a = row.get("addr", "")
+                if raw_a and raw_a.lower() != "ffffffff":
+                    addrs.append(raw_a)
+                for ae in entry.findall(addr_xpath):
+                    a = (ae.findtext("addr") or ae.text or "").strip()
+                    if a and a.lower() != "ffffffff" and a not in addrs:
+                        if len(addrs) < 16:
+                            addrs.append(a)
+                row["mgmtAddrs"] = addrs
+            rows.append(row)
+        return rows
+
+    def lldp_neighbors(self):
+        """Read LLDPMEDNeighborList, including nested MngAddrList/AddrEntry/addr."""
+        return self._read_neighbor_table(
+            "LLDPMEDNeighborList", "NeighborEntry", "./MngAddrList/AddrEntry")
+
+    def lldp_dot3_neighbors(self):
+        return self._read_neighbor_table(
+            "LLDPNeighborDot3List", "NeighborEntry")
+
+    def cdp_neighbors(self):
+        """Read CDPNeighborList, including nested AddressList entries."""
+        return self._read_neighbor_table(
+            "CDPNeighborList", "Entry", "./AddressList/*")
 
     # ---- LACP tuning -----------------------------------------------------
     def lacp_global(self):
@@ -2368,6 +2417,14 @@ def _post_update(say_=print):
         return
     subprocess.run(["systemctl", "enable", "encs-switch-startup.service"],
                    capture_output=True, check=False)
+    if os.path.exists("/etc/systemd/system/encs-link-watch.service"):
+        r1 = subprocess.run(["systemctl", "enable", "encs-link-watch.service"],
+                            capture_output=True, text=True, check=False)
+        r2 = subprocess.run(["systemctl", "restart", "encs-link-watch.service"],
+                            capture_output=True, text=True, check=False)
+        if r1.returncode != 0 or r2.returncode != 0:
+            err = (r1.stderr + r2.stderr).strip()
+            say_(f"  WARNING: encs-link-watch.service: {err or 'failed to start'}")
     old = stale_vlan_save()
     if old:
         say_("  " + stale_vlan_text(old))
@@ -2625,6 +2682,9 @@ mode (R) decides who hands out addresses and where GE0/x belongs:
                The VM has GE0/x to itself, as under NFVIS. Addresses,
                firewall and internet for VLAN 1 are set up in the VM, on its
                own web page. No setting on the switch can get around it.
+               With the router on, press R then b to add or remove a second
+               connection on GE0/1 (backup failover; each port gets its own
+               bridge). encs-link-watch passes cable unplugs to the VM.
 
 Switching over does every step and goes live at once; the front ports lose
 their link for a few seconds so that devices ask for a new address. Going
@@ -2725,9 +2785,12 @@ source, so the element names inside <IPv4Parameters> are unknown. Writing
 a guess would produce a rule the switch accepts and never matches, which is
 worse than not offering it. The ACL view says so if you select one.
 
-LLDP AND CDP NEIGHBOURS. The switch has neighbour tables (CDPNeighborList,
-LLDPMEDNeighborList, LLDPNeighborDot3List) but there is no view for them
-yet. Read them with encs-switch-api.
+LLDP AND CDP NEIGHBOURS. TAB -> neighbors shows what is plugged into the
+switch (LLDPMEDNeighborList, LLDPNeighborDot3List, CDPNeighborList) and any
+LLDP/CDP frames heard on GE0/0 and GE0/1 while the TUI is open on the host.
+Strings from remote devices are cleaned of control and escape characters.
+Use --neighbors to print the list, or --neighbors --redact to hide names,
+MAC addresses, IP addresses and serial numbers before sharing.
 
 POE + CDP. A Cisco 3802 AP does not reach full power while CDP is on, which
 is the default on every port. Turn CDP off on its port in TAB -> lldp
@@ -2944,6 +3007,7 @@ GROUPS = [
         ("mirror", "port mirroring (SPAN) - copy traffic to an analyser"),
         ("staticmac", "static MAC entries and the aging timer"),
         ("lldp", "LLDP and CDP - advertise this switch to neighbours"),
+        ("neighbors", "LLDP and CDP neighbours - what is plugged in"),
         ("lacp", "LACP tuning - system priority, port priority, timeout"),
         ("pvlan", "private VLANs - primary/isolated/community"),
     ]),
@@ -2977,6 +3041,7 @@ class UI:
         self.last_refresh = 0
         self.connected = True
         self.update_tag = None
+        _HOST_NEIGHBORS.start()
         self.watch = SaveWatch(sw)
         # Detail panels that need the view's side tables, not just the row.
         self.details = {k: f(self) for k, f in DETAIL_FACTORIES.items()}
@@ -3981,21 +4046,38 @@ class UI:
                          bad=True)
             return
         vm = self.extra().get("router")
-        opts = {"r": ("on", "router VM"), "n": ("off", "no router"),
-                "x": ("cut", "no router, no uplink")}
+        opts = {"r": ("on", "router"), "n": ("off", "no router"),
+                "x": ("cut", "no uplink")}
+        if vm and self.extra().get("wan"):
+            opts["b"] = ("backup", "backup WAN")
         if vm:
-            opts["d"] = ("delete", "delete VM")
+            opts["d"] = ("delete", "delete")
         act = self.ask_pick("mode", opts)
         if act is None:
             return
         cut = act == "cut"
-        act = "off" if cut else act
-        kw = dict(action=act, wan=None, lan=None, manage_from=None,
-                  isolate=False, no_uplink=cut, force=False, tui=True)
+        backup = act == "backup"
+        act = "on" if backup else ("off" if cut else act)
+        kw = dict(action=act, wan=None, wan2=None, uplink=None, lan=None,
+                  manage_from=None, isolate=False, no_uplink=cut,
+                  force=False, tui=True)
 
         def go():
             try:
-                if act == "on" and not self.extra().get("wan") \
+                if backup:
+                    cur = self.extra().get("wan") or []
+                    other = "GE0/0" if (cur and cur[0][0] == "GE0/1") else "GE0/1"
+                    if len(cur) >= 2:
+                        ans = input(
+                            f"\n  Backup port (current {cur[1][0]}; "
+                            f"{other} or none) [none]: "
+                        ).strip() or "none"
+                    else:
+                        ans = input(
+                            f"\n  Backup port ({other} or none) [{other}]: "
+                        ).strip() or other
+                    kw["wan2"] = ans
+                if act == "on" and not backup and not self.extra().get("wan") \
                         and not self.extra().get("uplinks"):
                     kw["wan"] = input("\n  Which port goes to your network "
                                       "or modem? GE0/0 or GE0/1 [GE0/0]: "
@@ -5486,12 +5568,16 @@ def vnet_summary(x):
     out = [line, f"{mgmt}   {'named bridges: ' + named if named else ''}"]
     ups, wan, vm = x.get("uplinks") or [], x.get("wan") or [], x.get("router")
     if wan:
-        lbl, _, link = wan[0]
         state = ("running" if vm["running"] else "NOT RUNNING") if vm else \
             "MISSING"
         out.append(f"mode: router VM - {vm['name'] if vm else 'the VM'} "
                    + (f"({vm['id']}) " if vm else "") + state)
-        out.append(f"{lbl} belongs to the router, {link}")
+        if len(wan) >= 2:
+            out.append(f"main: {wan[0][0]} ({wan[0][2]})   "
+                       f"backup: {wan[1][0]} ({wan[1][2]})")
+        else:
+            lbl, _, link = wan[0]
+            out.append(f"{lbl} belongs to the router, {link}")
     else:
         out.append("mode: no router"
                    + (f" - {vm['name']} ({vm['id']}) is kept, switched off"
@@ -5662,7 +5748,539 @@ def l3_summary(x):
 def lldp_summary(x):
     return [f"LLDP {ENABLED.get((x.get('LLDPEnabled') or '').strip(), '?')}"
             f"   advertise every {x.get('updateInterval', '?')}s"
-            f"   (neighbours are not shown here yet)"]
+            f"   (see TAB -> neighbors for received entries)"]
+
+
+# ------------------------------------------- LLDP / CDP neighbours (Feature C)
+_CTRL_RE = re.compile(
+    r"\x1b\[[0-9;?]*[ -/]*[@-~]"
+    r"|\x1b[\]PX^_][^\x07\x1b]*(?:\x07|\x1b\\)"
+    r"|\x9b[0-9;?]*[ -/]*[@-~]"
+    r"|\x9d[^\x07\x9c]*(?:\x07|\x9c)"
+    r"|[\x00-\x1f\x7f-\x9f]"
+    r"|[\u200b-\u200f\u2028-\u202e\u2066-\u2069]"
+)
+_LLDP_CAP_NAMES = ("other", "repeater", "bridge", "wlan",
+                   "router", "phone", "docsis", "station")
+_CDP_CAP_NAMES = ("router", "tb-bridge", "sr-bridge", "switch",
+                  "host", "igmp", "repeater")
+_LLDP_DST = b"\x01\x80\xc2\x00\x00\x0e"
+_CDP_DST = b"\x01\x00\x0c\xcc\xcc\xcc"
+_CDP_LLC = b"\xaa\xaa\x03\x00\x00\x0c\x20\x00"
+
+
+def clean_text(s, maxlen=64):
+    """Strip ANSI escapes and control chars from untrusted neighbour strings."""
+    if s is None:
+        return ""
+    txt = _CTRL_RE.sub("", str(s))
+    txt = " ".join(txt.split())
+    return txt[:maxlen]
+
+
+def _decode_lsb_bits(bits, names):
+    """Decode LSB-first bitstring observed on the ENCS 5412 ROS firmware."""
+    if not bits:
+        return ""
+    return ", ".join(nm for i, nm in enumerate(names)
+                     if i < len(bits) and bits[i] == "1")
+
+
+def lldp_caps(bits):
+    return _decode_lsb_bits((bits or "").strip(), _LLDP_CAP_NAMES)
+
+
+def cdp_caps(bits):
+    return _decode_lsb_bits((bits or "").strip(), _CDP_CAP_NAMES)
+
+
+def _decode_caps_mask(val, names):
+    return ", ".join(nm for i, nm in enumerate(names) if val & (1 << i))
+
+
+_MAX_MGMT_ADDRS = 16
+
+
+def _add_addr(addrs, ip):
+    if ip and ip not in addrs and len(addrs) < _MAX_MGMT_ADDRS:
+        addrs.append(ip)
+
+
+def _decode_netaddr(raw):
+    if len(raw) == 5 and raw[0] == 1:
+        return ".".join(str(x) for x in raw[1:5])
+    if len(raw) == 17 and raw[0] == 2:
+        try:
+            return socket.inet_ntop(socket.AF_INET6, raw[1:17])
+        except OSError:
+            pass
+    return ""
+
+
+def redact_neighbor(row):
+    """Hide identifying fields (names, MACs, IPs, serials) for safe sharing."""
+    out = dict(row)
+    for k in ("device", "deviceID", "remote", "mgmtIP", "platform", "mfr",
+              "serial", "sysDesc", "portDesc", "osVer", "vtpDomain"):
+        if out.get(k):
+            out[k] = "<redacted>"
+    if out.get("mgmtAddrs"):
+        out["mgmtAddrs"] = ["<redacted>"]
+    return out
+
+
+def _ge0_label_map():
+    """Map host I350 NIC names to GE0/0, GE0/1 when unambiguous."""
+    cards = {}
+    for p in os.listdir("/sys/class/net") if os.path.isdir("/sys/class/net") else ():
+        dev = f"/sys/class/net/{p}/device"
+        try:
+            ven = open(f"{dev}/vendor").read().strip()
+            did = open(f"{dev}/device").read().strip()
+        except OSError:
+            continue
+        if ven != "0x8086" or did not in ("0x1521", "0x1522"):
+            continue
+        pci = os.path.basename(os.path.realpath(dev))
+        slot, _, fn = pci.rpartition(".")
+        cards.setdefault(slot, {})[fn] = p
+    if len(cards) != 1:
+        return {}
+    fns = next(iter(cards.values()))
+    if sorted(fns) != ["0", "1"]:
+        return {}
+    return {fns["0"]: "GE0/0", fns["1"]: "GE0/1"}
+
+
+def _fmt_mac(b):
+    return ":".join(f"{x:02x}" for x in b)
+
+
+def _decode_lldp_id(val, is_port=False):
+    if len(val) < 2:
+        return ""
+    sub, rest = val[0], val[1:]
+    mac_sub = 3 if is_port else 4
+    net_sub = 4 if is_port else 5
+    if sub == mac_sub and len(rest) == 6:
+        return _fmt_mac(rest)
+    if sub == net_sub:
+        return _decode_netaddr(rest)
+    return clean_text(rest.decode("utf-8", errors="replace")) or rest.hex()
+
+
+def parse_lldp_frame(frame, ifname, label_map=None):
+    """Parse an Ethernet LLDP frame (IEEE 802.1AB). Returns dict or None."""
+    if not frame or len(frame) < 16 or frame[:6] != _LLDP_DST:
+        return None
+    if frame[12:14] != b"\x88\xcc":
+        return None
+    lmap = label_map if label_map is not None else _ge0_label_map()
+    pos, end = 14, len(frame)
+    row = {
+        "port": lmap.get(ifname, ifname),
+        "ifname": ifname,
+        "proto": "LLDP",
+        "source": "host",
+        "device": "",
+        "deviceID": _fmt_mac(frame[6:12]),
+        "remote": "",
+        "mgmtIP": "",
+        "mgmtAddrs": [],
+        "platform": "",
+        "portDesc": "",
+        "sysDesc": "",
+        "caps": "",
+        "ttl": "",
+        "nativeVLAN": "",
+        "maxFrmSize": "",
+        "poe": "",
+        "serial": "",
+        "mfr": "",
+        "osVer": "",
+        "vtpDomain": "",
+    }
+    saw_end = False
+    mandatory = 0
+    while pos + 2 <= end:
+        hdr = struct.unpack("!H", frame[pos:pos + 2])[0]
+        pos += 2
+        tp, ln = hdr >> 9, hdr & 0x1ff
+        if tp == 0:
+            if ln != 0:
+                return None
+            saw_end = True
+            break
+        if pos + ln > end:
+            return None
+        val = frame[pos:pos + ln]
+        pos += ln
+        if tp == 1:
+            mandatory |= 1
+            row["deviceID"] = _decode_lldp_id(val, is_port=False) or row["deviceID"]
+        elif tp == 2:
+            mandatory |= 2
+            row["remote"] = _decode_lldp_id(val, is_port=True)
+        elif tp == 3 and ln == 2:
+            mandatory |= 4
+            row["ttl"] = str(struct.unpack("!H", val)[0])
+        elif tp == 4:
+            row["portDesc"] = clean_text(val.decode("utf-8", errors="replace"), 96)
+        elif tp == 5:
+            row["device"] = clean_text(val.decode("utf-8", errors="replace"))
+        elif tp == 6:
+            row["sysDesc"] = clean_text(val.decode("utf-8", errors="replace"), 128)
+        elif tp == 7 and ln >= 4:
+            en = struct.unpack("!H", val[2:4])[0]
+            row["caps"] = _decode_caps_mask(en, _LLDP_CAP_NAMES)
+        elif tp == 8 and ln >= 6:
+            alen = val[0]
+            if alen == 5 and val[1] == 1 and ln >= 6:
+                _add_addr(row["mgmtAddrs"], ".".join(str(x) for x in val[2:6]))
+            elif alen == 17 and val[1] == 2 and ln >= 18:
+                try:
+                    _add_addr(row["mgmtAddrs"],
+                              socket.inet_ntop(socket.AF_INET6, val[2:18]))
+                except OSError:
+                    pass
+    if not saw_end or mandatory != 7:
+        return None
+    row["mgmtIP"] = row["mgmtAddrs"][0] if row["mgmtAddrs"] else ""
+    row["device"] = row["device"] or row["deviceID"]
+    return row
+
+
+def _parse_cdp_addrs(val, addrs):
+    if len(val) < 4:
+        return
+    cnt = struct.unpack("!I", val[:4])[0]
+    ap = 4
+    for _ in range(min(cnt, _MAX_MGMT_ADDRS)):
+        if ap + 2 > len(val):
+            break
+        ptype, plen = val[ap], val[ap + 1]
+        ap += 2
+        if ap + plen > len(val):
+            break
+        proto = val[ap:ap + plen]
+        ap += plen
+        if ap + 2 > len(val):
+            break
+        alen = struct.unpack("!H", val[ap:ap + 2])[0]
+        ap += 2
+        if ap + alen > len(val):
+            break
+        addr = val[ap:ap + alen]
+        ap += alen
+        if ptype == 1 and proto == b"\xcc" and alen == 4:
+            _add_addr(addrs, ".".join(str(x) for x in addr))
+        elif ptype == 2 and proto.endswith(b"\x86\xdd") and alen == 16:
+            try:
+                _add_addr(addrs, socket.inet_ntop(socket.AF_INET6, addr))
+            except OSError:
+                pass
+
+
+def parse_cdp_frame(frame, ifname, label_map=None):
+    """Parse an 802.3/SNAP CDP frame. Returns dict or None."""
+    if not frame or len(frame) < 26 or frame[:6] != _CDP_DST:
+        return None
+    eth_len = struct.unpack("!H", frame[12:14])[0]
+    if eth_len < 12 or eth_len > 1500 or 14 + eth_len > len(frame):
+        return None
+    if frame[14:22] != _CDP_LLC:
+        return None
+    ver, ttl, _csum = struct.unpack("!BBH", frame[22:26])
+    if ver not in (1, 2):
+        return None
+    lmap = label_map if label_map is not None else _ge0_label_map()
+    pos, end = 26, 14 + eth_len
+    row = {
+        "port": lmap.get(ifname, ifname),
+        "ifname": ifname,
+        "proto": "CDP",
+        "source": "host",
+        "device": "",
+        "deviceID": _fmt_mac(frame[6:12]),
+        "remote": "",
+        "mgmtIP": "",
+        "mgmtAddrs": [],
+        "platform": "",
+        "portDesc": "",
+        "sysDesc": "",
+        "caps": "",
+        "ttl": str(ttl),
+        "nativeVLAN": "",
+        "maxFrmSize": "",
+        "poe": "",
+        "serial": "",
+        "mfr": "",
+        "osVer": "",
+        "vtpDomain": "",
+    }
+    while pos + 4 <= end:
+        tp, ln = struct.unpack("!HH", frame[pos:pos + 4])
+        if ln < 4 or pos + ln > end:
+            return None
+        val = frame[pos + 4:pos + ln]
+        pos += ln
+        if tp == 0x0001:
+            row["device"] = clean_text(val.decode("utf-8", errors="replace"))
+        elif tp in (0x0002, 0x0016):
+            _parse_cdp_addrs(val, row["mgmtAddrs"])
+        elif tp == 0x0003:
+            row["remote"] = clean_text(val.decode("utf-8", errors="replace"), 32)
+        elif tp == 0x0004 and len(val) == 4:
+            row["caps"] = _decode_caps_mask(struct.unpack("!I", val)[0],
+                                            _CDP_CAP_NAMES)
+        elif tp == 0x0005:
+            row["osVer"] = clean_text(val.decode("utf-8", errors="replace"), 128)
+        elif tp == 0x0006:
+            row["platform"] = clean_text(val.decode("utf-8", errors="replace"))
+        elif tp == 0x0009:
+            row["vtpDomain"] = clean_text(val.decode("utf-8", errors="replace"))
+        elif tp == 0x000a and len(val) == 2:
+            row["nativeVLAN"] = str(struct.unpack("!H", val)[0])
+    row["mgmtIP"] = row["mgmtAddrs"][0] if row["mgmtAddrs"] else ""
+    row["device"] = row["device"] or row["deviceID"]
+    return row
+
+
+def _attach_lldp_cdp_bpf(sock):
+    """Attach classic BPF matching dst 01:80:c2:00:00:0e or 01:00:0c:cc:cc:cc."""
+    import ctypes
+    SO_ATTACH_FILTER = 26
+    insns = [
+        (0x20, 0, 0, 0),            # 0: ld [0]
+        (0x15, 0, 3, 0x0180c200),   # 1: jeq 01:80:c2:00 -> 2, else 5
+        (0x28, 0, 0, 4),            # 2: ldh [4]
+        (0x15, 5, 6, 0x0000000e),   # 3: jeq 00:0e -> 9 (pass), else 10 (drop)
+        (0x06, 0, 0, 0),            # 4: unused safety drop
+        (0x15, 0, 4, 0x01000ccc),   # 5: jeq 01:00:0c:cc -> 6, else 10 (drop)
+        (0x28, 0, 0, 4),            # 6: ldh [4]
+        (0x15, 1, 2, 0x0000cccc),   # 7: jeq cc:cc -> 9 (pass), else 10 (drop)
+        (0x06, 0, 0, 0),            # 8: unused safety drop
+        (0x06, 0, 0, 2048),         # 9: ret #2048 (pass)
+        (0x06, 0, 0, 0),            # 10: ret #0 (drop)
+    ]
+    raw = b"".join(struct.pack("HBBI", c, jt, jf, k) for c, jt, jf, k in insns)
+    buf = ctypes.create_string_buffer(raw)
+    fprog = struct.pack("HL", len(insns), ctypes.addressof(buf))
+    sock.setsockopt(socket.SOL_SOCKET, SO_ATTACH_FILTER, fprog)
+
+
+class HostNeighborListener:
+    """Best-effort AF_PACKET listener for LLDP/CDP arriving on GE0/0 and GE0/1."""
+
+    MAX_ENTRIES = 64
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._entries = {}
+        self._started = False
+        self._label_map = {}
+        self.ifaces = []
+
+    def start(self):
+        with self._lock:
+            if self._started:
+                return
+            self._started = True
+        if not hasattr(socket, "AF_PACKET") or os.geteuid() != 0:
+            return
+        self._label_map = _ge0_label_map()
+        for ifn in sorted(self._label_map.keys()):
+            try:
+                sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW,
+                                     socket.htons(0x0003))
+                _attach_lldp_cdp_bpf(sock)
+                sock.bind((ifn, 0))
+                sock.settimeout(1.0)
+            except OSError:
+                continue
+            with self._lock:
+                self.ifaces.append(ifn)
+            th = threading.Thread(target=self._run_iface, args=(ifn, sock),
+                                  daemon=True)
+            th.start()
+
+    def _run_iface(self, ifname, sock):
+        outgoing = getattr(socket, "PACKET_OUTGOING", 4)
+        try:
+            while True:
+                try:
+                    frame, addr = sock.recvfrom(2048)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                if len(frame) < 14 or (len(addr) >= 3 and addr[2] == outgoing):
+                    continue
+                dst = frame[:6]
+                row = (parse_lldp_frame(frame, ifname, self._label_map)
+                       if dst == _LLDP_DST
+                       else parse_cdp_frame(frame, ifname, self._label_map)
+                       if dst == _CDP_DST
+                       else None)
+                if not row:
+                    continue
+                self.store(row)
+        finally:
+            sock.close()
+
+    def store(self, row, now=None):
+        now = time.monotonic() if now is None else now
+        try:
+            ttl = int(row.get("ttl") or 120)
+        except ValueError:
+            ttl = 120
+        key = (row.get("ifname", ""), row["proto"],
+               row.get("deviceID") or row.get("device", ""),
+               row.get("remote", ""))
+        with self._lock:
+            stale = [k for k, (exp, _) in self._entries.items() if exp <= now]
+            for k in stale:
+                self._entries.pop(k, None)
+            if ttl == 0:
+                self._entries.pop(key, None)
+            elif len(self._entries) < self.MAX_ENTRIES or key in self._entries:
+                self._entries[key] = (now + max(ttl, 30), row)
+
+    def snapshot(self, now=None):
+        now = time.monotonic() if now is None else now
+        with self._lock:
+            stale = [k for k, (exp, _) in self._entries.items() if exp <= now]
+            for k in stale:
+                self._entries.pop(k, None)
+            return [dict(r) for _, r in self._entries.values()]
+
+
+_HOST_NEIGHBORS = HostNeighborListener()
+
+
+def _port_display(ifname):
+    if not ifname:
+        return "?"
+    lbl = panel_label(ifname)
+    return ifname if lbl in ("", "-") else lbl
+
+
+def fetch_neighbors(sw):
+    """Unified LLDP + Dot3 + CDP rows from the switch, plus host GE0/x cache."""
+    dot3 = {}
+    for d in _try(sw.lldp_dot3_neighbors, []) or []:
+        dot3[(d.get("interfaceName", ""), d.get("neighborID", ""))] = d
+    rows = []
+    for n in _try(sw.lldp_neighbors, []) or []:
+        ifname = clean_text(n.get("interfaceName"), 16)
+        d3 = dot3.get((n.get("interfaceName", ""), n.get("neighborID", "")), {})
+        addrs = [clean_text(a, 45) for a in (n.get("mgmtAddrs") or [])]
+        addrs = [a for a in addrs if a]
+        mfr = clean_text(n.get("InvntryMfrName"))
+        model = clean_text(n.get("InvntryModelName"))
+        plat = " ".join(x for x in (mfr, model) if x) or clean_text(
+            n.get("systemDescription"), 64)
+        pwr = clean_text(d3.get("pwrPseAllocatedPowerValue")
+                         or n.get("PSEPowerAvailable")
+                         or n.get("PDPowerRequired"), 16)
+        rows.append({
+            "port": _port_display(ifname),
+            "ifname": ifname,
+            "proto": "LLDP",
+            "source": "switch",
+            "device": clean_text(n.get("systemName"))
+                      or clean_text(n.get("deviceID")),
+            "deviceID": clean_text(n.get("deviceID")),
+            "remote": clean_text(n.get("advertisedPortID"), 32),
+            "mgmtIP": addrs[0] if addrs else "",
+            "mgmtAddrs": addrs,
+            "platform": plat,
+            "portDesc": clean_text(n.get("portDescription"), 96),
+            "sysDesc": clean_text(n.get("systemDescription"), 128),
+            "caps": lldp_caps(n.get("systemCapabilitiesEnabled")
+                              or n.get("systemCapabilitiesSupported")),
+            "ttl": clean_text(n.get("TTL"), 12),
+            "nativeVLAN": clean_text(n.get("dot1PVID"), 12),
+            "maxFrmSize": clean_text(d3.get("maxFrmSize"), 12),
+            "poe": pwr,
+            "serial": clean_text(n.get("InvntrySerNo")),
+            "mfr": mfr,
+            "osVer": clean_text(n.get("InvntrySWRev")),
+            "vtpDomain": "",
+        })
+    for c in _try(sw.cdp_neighbors, []) or []:
+        ifname = clean_text(c.get("interfaceName"), 16)
+        addrs = [clean_text(a, 45) for a in (c.get("mgmtAddrs") or [])]
+        addrs = [a for a in addrs if a]
+        rows.append({
+            "port": _port_display(ifname),
+            "ifname": ifname,
+            "proto": "CDP",
+            "source": "switch",
+            "device": clean_text(c.get("remDeviceID"))
+                      or clean_text(c.get("remSysName")),
+            "deviceID": clean_text(c.get("remDeviceID")),
+            "remote": clean_text(c.get("remPortID"), 32),
+            "mgmtIP": addrs[0] if addrs else "",
+            "mgmtAddrs": addrs,
+            "platform": clean_text(c.get("platform")),
+            "portDesc": "",
+            "sysDesc": "",
+            "caps": cdp_caps(c.get("capability")),
+            "ttl": clean_text(c.get("TTL"), 12),
+            "nativeVLAN": clean_text(c.get("nativeVLANID"), 12),
+            "maxFrmSize": "",
+            "poe": clean_text(c.get("powerConsumption"), 16),
+            "serial": "",
+            "mfr": "",
+            "osVer": clean_text(c.get("remOSVer"), 128),
+            "vtpDomain": clean_text(c.get("VTPMgmtDomain")),
+        })
+    rows.extend(_HOST_NEIGHBORS.snapshot())
+    rows.sort(key=lambda r: (r.get("port", ""), r.get("proto", ""),
+                             r.get("device", "")))
+    return {"rows": rows, "extra": {"host_ifaces": list(_HOST_NEIGHBORS.ifaces)}}
+
+
+def neighbors_summary(x):
+    ifaces = x.get("host_ifaces") or []
+    host_note = (f"   listening on {', '.join(ifaces)}" if ifaces
+                 else "   (switch ports only)")
+    return [f"LLDP/CDP neighbours{host_note}"]
+
+
+def neighbors_detail(r):
+    lines = [
+        f"{r.get('port', '?')}   {r.get('proto', '?')}   "
+        f"TTL {r.get('ttl') or '?'}s   source: {r.get('source', 'switch')}",
+        f"device: {r.get('device') or '-'}   id: {r.get('deviceID') or '-'}",
+        f"remote port: {r.get('remote') or '-'}"
+        + (f"   ({r['portDesc']})" if r.get("portDesc") else ""),
+    ]
+    if r.get("mgmtAddrs"):
+        lines.append(f"mgmt addr: {', '.join(r['mgmtAddrs'])}")
+    if r.get("caps"):
+        lines.append(f"capabilities: {r['caps']}")
+    if r.get("platform") or r.get("nativeVLAN"):
+        lines.append(f"platform: {r.get('platform') or '-'}"
+                     + (f"   native VLAN {r['nativeVLAN']}"
+                        if r.get("nativeVLAN") else ""))
+    if r.get("sysDesc"):
+        lines.append(f"system: {r['sysDesc']}")
+    if r.get("osVer"):
+        lines.append(f"software: {r['osVer']}")
+    extra = []
+    if r.get("serial"):
+        extra.append(f"serial {r['serial']}")
+    if r.get("maxFrmSize"):
+        extra.append(f"max frame {r['maxFrmSize']}")
+    if r.get("poe") and r.get("poe") != "0":
+        extra.append(f"PoE {r['poe']}")
+    if r.get("vtpDomain"):
+        extra.append(f"VTP {r['vtpDomain']}")
+    if extra:
+        lines.append("   ".join(extra))
+    return lines
 
 
 def lacp_summary(x):
@@ -5822,6 +6440,19 @@ SPECS = {
         "keys": "ENTER lldp mode   SPACE cdp on/off   g global settings",
         "empty": "no LLDP interface table on this firmware",
     },
+    "neighbors": {
+        "fetch": fetch_neighbors, "summary": neighbors_summary,
+        "detail": neighbors_detail,
+        "cols": [("port", 8, raw("port")),
+                 ("proto", 6, raw("proto")),
+                 ("device", 20, raw("device")),
+                 ("remote", 12, raw("remote")),
+                 ("mgmt ip", 16, raw("mgmtIP")),
+                 ("platform", 0, lambda r: r.get("platform") or r.get("sysDesc", ""))],
+        "actions": {},
+        "keys": "r refresh   TAB other views",
+        "empty": "no LLDP/CDP neighbours seen yet",
+    },
     "lacp": {
         "fetch": fetch_lacp, "summary": lacp_summary,
         "cols": [("port", 10, raw("interfaceName")),
@@ -5932,6 +6563,31 @@ def cli_status(sw):
     return 0
 
 
+def cli_neighbors(sw, redact=False):
+    try:
+        sw.login()
+        data = fetch_neighbors(sw)
+        rows = data["rows"]
+    except SwitchError as e:
+        print(f"ERROR: {e}")
+        return 1
+    finally:
+        try:
+            sw.logout()
+        except SwitchError:
+            pass
+    if not rows:
+        print("no LLDP/CDP neighbours seen")
+        return 0
+    for r in rows:
+        if redact:
+            r = redact_neighbor(r)
+        print(f"{r['port'][:7]:<8} {r['proto'][:5]:<5} {r['device'][:20]:<20} "
+              f"{r['remote'][:12]:<12} {r['mgmtIP'][:16]:<16} "
+              f"{r['platform'] or r['sysDesc']}")
+    return 0
+
+
 def main():
     sw = Switch()
     arg = sys.argv[1] if len(sys.argv) > 1 else ""
@@ -5957,6 +6613,8 @@ def main():
         return
     if arg == "--status":
         sys.exit(cli_status(sw))
+    if arg == "--neighbors":
+        sys.exit(cli_neighbors(sw, redact="--redact" in sys.argv))
     if arg in ("--save", "--apply"):
         try:
             sw.login()

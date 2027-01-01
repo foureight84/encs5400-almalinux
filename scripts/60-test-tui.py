@@ -219,6 +219,34 @@ FIXTURES = {
         <Entry><interfaceName>gi0</interfaceName><enbl>1</enbl></Entry>
         <Entry><interfaceName>te2</interfaceName><enbl>2</enbl></Entry>
       </CDPInterfaceList>""",
+    "LLDPMEDNeighborList": """
+      <LLDPMEDNeighborList>
+        <NeighborEntry>
+          <interfaceName>gi0</interfaceName><neighborID>1</neighborID>
+          <deviceID>02:54:00:cc:dd:ee</deviceID>
+          <advertisedPortID>ether1</advertisedPortID><TTL>120</TTL>
+          <systemName>test-ap</systemName>
+          <systemCapabilitiesEnabled>0010100000000000</systemCapabilitiesEnabled>
+          <InvntryModelName>AP-1</InvntryModelName>
+          <MngAddrList><AddrEntry><addr>192.0.2.10</addr></AddrEntry></MngAddrList>
+        </NeighborEntry>
+      </LLDPMEDNeighborList>""",
+    "LLDPNeighborDot3List": """
+      <LLDPNeighborDot3List>
+        <NeighborEntry>
+          <interfaceName>gi0</interfaceName><neighborID>1</neighborID>
+          <maxFrmSize>9216</maxFrmSize>
+        </NeighborEntry>
+      </LLDPNeighborDot3List>""",
+    "CDPNeighborList": """
+      <CDPNeighborList>
+        <Entry>
+          <interfaceName>gi1</interfaceName><remDeviceID>test-sw</remDeviceID>
+          <TTL>180</TTL><platform>SW-1</platform><remPortID>Gi0/1</remPortID>
+          <addr>ffffffff</addr><nativeVLANID>1</nativeVLANID>
+          <capability>11010000000000000000000000000000</capability>
+        </Entry>
+      </CDPNeighborList>""",
     "LACPGlobalSetting": """
       <LACPGlobalSetting><LACPSystemPriority>1</LACPSystemPriority>
         <LAGLoadBalance>1</LAGLoadBalance></LACPGlobalSetting>""",

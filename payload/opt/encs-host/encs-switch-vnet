@@ -84,9 +84,11 @@ from importlib.machinery import SourceFileLoader
 # a name that sorts away from the Proxmox-managed bridges makes it obvious in
 # `ip -br link` which one is the switch backplane.
 BRIDGE = os.environ.get("ENCS_BRIDGE", "swbr0")
-# The stand-in for NFVIS's wan-br, and it exists only while a router VM owns
-# GE0/0 or GE0/1. That is what makes the file say which mode this host is in.
+# The stand-in for NFVIS's wan-br / wan2-br. They exist only while a router VM
+# owns GE0/0 or GE0/1, each port on its own bridge (never both in one bridge).
 WAN_BRIDGE = os.environ.get("ENCS_WAN_BRIDGE", "wanbr0")
+WAN2_BRIDGE = os.environ.get("ENCS_WAN2_BRIDGE", "wanbr1")
+WAN_MARKER = "Changed by encs-switch-vnet router"
 MGMT_IF = os.environ.get("VLAN_IF", "sw2363")
 MGMT_ADDR = os.environ.get("HOST_IP", "169.254.1.1")
 MTU = os.environ.get("MTU", "9216")
@@ -317,10 +319,29 @@ def comment_uplink(label, bridge=BRIDGE):
             f"to that same network - that is a loop.")
 
 
-def comment_wan(label):
-    return (f"#{label}: outside network of the router VM, the NFVIS wan-br "
-            f"equivalent. The GE1/x front ports are not on it. Changed by "
-            f"encs-switch-vnet router.")
+def comment_wan(label, role="outside network"):
+    return (f"#{label}: {role} of the router VM, the NFVIS wan-br "
+            f"equivalent. The GE1/x front ports are not on it. {WAN_MARKER}.")
+
+
+def wan_bridges():
+    return (WAN_BRIDGE, WAN2_BRIDGE)
+
+
+def wan_bridge_for(idx):
+    return WAN_BRIDGE if idx == 0 else WAN2_BRIDGE
+
+
+def _validate_wan_list(wan):
+    if len({BRIDGE, WAN_BRIDGE, WAN2_BRIDGE}) != 3:
+        raise ValueError(
+            f"bridge names must be distinct: {BRIDGE}, {WAN_BRIDGE}, "
+            f"{WAN2_BRIDGE}")
+    if len(wan) > 2:
+        raise ValueError(f"at most 2 WAN ports supported, got {len(wan)}")
+    names = [n if isinstance(n, str) else n[0] for n in wan]
+    if len(set(names)) != len(names):
+        raise ValueError(f"duplicate WAN port in {names}")
 
 
 def mgmt_comment(bridge=BRIDGE):
@@ -449,6 +470,7 @@ def render_managed(backplane, vnets, bridge=BRIDGE, mgmt_if=MGMT_IF,
          COMMENT_BACKPLANE,
          f"    mtu {mtu}",
          ""]
+    _validate_wan_list(wan)
     for name, label in uplinks:
         # VLAN 1 and nothing else. Without this line the port would inherit
         # the bridge's 2-4094 list, and the switch's management VLAN - with
@@ -458,23 +480,30 @@ def render_managed(backplane, vnets, bridge=BRIDGE, mgmt_if=MGMT_IF,
               comment_uplink(label, bridge),
               "    bridge-access 1",
               ""]
-    for name, label in wan:
+    for idx, (name, label) in enumerate(wan):
+        role = ("main outside network" if len(wan) == 2 and idx == 0
+                else "backup outside network" if idx == 1
+                else "outside network")
         L += [f"auto {name}",
               f"iface {name} inet manual",
-              comment_wan(label),
+              comment_wan(label, role),
               ""]
-    if wan:
-        L += [f"auto {WAN_BRIDGE}",
-              f"iface {WAN_BRIDGE} inet manual",
-              comment_wan(", ".join(label for _, label in wan)),
-              "    bridge-ports " + " ".join(n for n, _ in wan),
+    for idx, (name, label) in enumerate(wan):
+        br = wan_bridge_for(idx)
+        role = ("main outside network" if len(wan) == 2 and idx == 0
+                else "backup outside network" if idx == 1
+                else "outside network")
+        L += [f"auto {br}",
+              f"iface {br} inet manual",
+              comment_wan(label, role),
+              f"    bridge-ports {name}",
               "    bridge-stp off",
               "    bridge-fd 0",
               # This may be cabled straight to a modem. Without this line the
               # HOST would take a public IPv6 address there, in front of any
               # firewall.
               f"    post-up echo 1 > "
-              f"/proc/sys/net/ipv6/conf/{WAN_BRIDGE}/disable_ipv6 || true",
+              f"/proc/sys/net/ipv6/conf/{br}/disable_ipv6 || true",
               ""]
     L += [
          f"auto {bridge}",
@@ -625,15 +654,74 @@ def parse_uplinks(text, backplane, bridge=BRIDGE):
     return []
 
 
-def parse_wan(text):
-    """The NICs a router VM has to itself. Non-empty means router mode.
+def _all_stanzas(text, name):
+    """List of stanza line lists for every `iface <name>` stanza."""
+    lines = text.splitlines()
+    starters = re.compile(
+        r"^\s*(?:auto|allow-\S+|iface|source|source-directory|mapping)\s"
+    )
+    out = []
+    i, n = 0, len(lines)
+    while i < n:
+        m = re.match(r"^\s*iface\s+(\S+)\s", lines[i])
+        if not m or m.group(1) != name:
+            i += 1
+            continue
+        j = i + 1
+        while j < n and not starters.match(lines[j]):
+            if not lines[j].strip():
+                # Stop at blank line if followed by a comment (next stanza's).
+                k = j + 1
+                while k < n and not lines[k].strip():
+                    k += 1
+                if k < n and lines[k].lstrip().startswith("#"):
+                    break
+            j += 1
+        out.append(lines[i + 1:j])
+        i = j
+    return out
 
-    Goes by our comment as well as the name: a bridge somebody else called
-    wanbr0 is theirs, and "router off" would hand its NIC to the switch.
+
+def _managed_wan_stanzas(text):
+    """Return dict {bridge: [ports]} for managed WAN bridges (single stanza)."""
+    out = {}
+    for br in wan_bridges():
+        stanzas = _all_stanzas(text, br)
+        if len(stanzas) != 1:
+            continue
+        body = stanzas[0]
+        if not any(WAN_MARKER in ln for ln in body):
+            continue
+        ports = []
+        for ln in body:
+            if ln.lstrip().startswith("#"):
+                continue
+            m = re.match(r"^\s*bridge[-_]ports\s+(.*)$", ln.split("#", 1)[0])
+            if m:
+                ports.extend(p for p in m.group(1).split() if p != "none")
+        out[br] = ports
+    return out
+
+
+def parse_wan_map(text):
+    """[(bridge, ifname)] for managed router WAN bridges (wanbr0, wanbr1)."""
+    out = []
+    managed = _managed_wan_stanzas(text)
+    for br in wan_bridges():
+        ports = managed.get(br)
+        if ports and len(ports) == 1:
+            out.append((br, ports[0]))
+    return out
+
+
+def parse_wan(text):
+    """The NICs a router VM has to itself, in order [main] or [main, backup].
+
+    Goes by our comment inside each bridge's stanza as well as the name: a
+    bridge somebody else called wanbr0/wanbr1 is theirs, and "router off"
+    would hand its NIC to the switch.
     """
-    if "Changed by encs-switch-vnet router" not in text:
-        return []
-    return parse_uplinks(text, "none", WAN_BRIDGE)
+    return [n for _, n in parse_wan_map(text)]
 
 
 def current_uplinks(text, backplane):
@@ -660,8 +748,8 @@ def nic_conflict(text, name, bridge=BRIDGE):
     working. Taking one that is already doing something is how a host drops
     off the network, so every existing use is a refusal, not a warning.
     """
-    cur, mine = None, (None, bridge) + ((WAN_BRIDGE,) if parse_wan(text)
-                                        else ())
+    managed_wans = {br for br, _ in parse_wan_map(text)}
+    cur, mine = None, {None, bridge} | managed_wans
     for line in text.splitlines():
         m = re.match(r"\s*iface\s+(\S+)\s+\S+\s+(\S+)", line)
         if m:
@@ -702,6 +790,7 @@ def compose(text, backplane, vnets, uplinks, wan=None):
         for n in set(parse_wan(text)) - set(wan):
             warn(f"{n}, the router's port, does not exist on this host any "
                  f"more. Give it one: encs-switch-vnet router on --wan GE0/0")
+    _validate_wan_list(wan)
     replaced = BEGIN in text and END in text
     if replaced:
         text = text.split(BEGIN)[0] + _HOLE + text.split(END, 1)[1]
@@ -709,14 +798,15 @@ def compose(text, backplane, vnets, uplinks, wan=None):
         # No markers: either this is the first run, or the Proxmox GUI
         # rewrote the file and our stanzas are now loose in it. Old uplinks
         # go back to being plain NICs; the rest is commented out below.
-        old = set(parse_uplinks(text, backplane)) | set(parse_wan(text))
-        if parse_wan(text):
-            old.add(WAN_BRIDGE)
+        wmap = parse_wan_map(text)
+        old = set(parse_uplinks(text, backplane)) | {n for _, n in wmap}
+        old_brs = {br for br, _ in wmap}
+        old |= old_brs
         text, gone = strip_ifaces(text, old)
-        for n in (g for g in gone if g != WAN_BRIDGE):
+        for n in (g for g in gone if g not in old_brs):
             text = text.rstrip("\n") + f"\n\niface {n} inet manual\n"
     text, _ = uncomment_legacy(text)
-    ours = {WAN_BRIDGE} if wan else set()
+    ours = {wan_bridge_for(i) for i in range(len(wan))}
     text, moved = comment_out_legacy(
         text, {backplane, MGMT_IF, BRIDGE} | ours | set(uplinks) | set(wan))
     block = render_managed(backplane, vnets,
@@ -1641,9 +1731,15 @@ def cmd_uplink(args):
     if not args.port:
         say("Uplink")
         for lbl, n in ports or [(n, n) for n in now]:
-            role = (f"uplink of {BRIDGE}" if n in now else
-                    f"used by {router_name()}" if n in wan else
-                    nic_conflict(old_main, n) or "not used")
+            if n in now:
+                role = f"uplink of {BRIDGE}"
+            elif n in wan:
+                tag = (" (main)" if len(wan) == 2 and n == wan[0]
+                       else " (backup)" if len(wan) == 2 and n == wan[1]
+                       else "")
+                role = f"used by {router_name()}{tag}"
+            else:
+                role = nic_conflict(old_main, n) or "not used"
             print(f"  {lbl:<6} {n:<14} {link_word(n):<9} {role}")
         for n in now:
             if ports and n not in [p for _, p in ports]:
@@ -1665,8 +1761,9 @@ def cmd_uplink(args):
     if err:
         sys.exit(f"ERROR: {err}")
     if nic and wan:
+        used = ", ".join(uplink_label(n) for n in wan)
         sys.exit(f"ERROR: the front ports are behind {router_name()}, which "
-                 f"uses {uplink_label(wan[0])}.\n"
+                 f"uses {used}.\n"
                  f"       An uplink would put its DHCP server on that "
                  f"network, and let the ports past its firewall.\n"
                  f"       No router any more:  encs-switch-vnet router off\n"
@@ -1801,9 +1898,15 @@ def guests_on(bridge):
                                            bridge_members(bridge)) if m})
 
 
+def foreign_wan_bridges(text):
+    managed = set(_managed_wan_stanzas(text))
+    return [br for br in wan_bridges()
+            if has_bridge(text, br) and br not in managed]
+
+
 def foreign_wan(text):
-    """Is there a bridge called wanbr0 that we did not make?"""
-    return has_bridge(text, WAN_BRIDGE) and not parse_wan(text)
+    """Is there a wanbr0/wanbr1 bridge that we did not make?"""
+    return bool(foreign_wan_bridges(text))
 
 
 def two_sided_guests():
@@ -1829,15 +1932,18 @@ def warn_two_sided():
 def router_danger():
     """Why an uplink on swbr0 would put a router's DHCP on somebody's network.
 
-    None when it would not. Whatever still runs on the outside bridge counts
-    as a router, whoever made it and whatever its notes say.
+    None when it would not. Whatever still runs on either outside bridge
+    counts as a router, whoever made it and whatever its notes say.
     """
-    on = guests_on(WAN_BRIDGE)
-    if foreign_wan(read(IFACES)):
-        on = [v for v in on if v in guests_on(BRIDGE)]
-    if on:
-        return (f"VM {', '.join(on)} is running on {WAN_BRIDGE}, as a router "
-                f"does. Shut it down first")
+    text = read(IFACES)
+    foreign = set(foreign_wan_bridges(text))
+    for br in wan_bridges():
+        on = guests_on(br)
+        if br in foreign:
+            on = [v for v in on if v in guests_on(BRIDGE)]
+        if on:
+            return (f"VM {', '.join(on)} is running on {br}, as a router "
+                    f"does. Shut it down first")
     for vm in find_routers():
         if vm["running"] and router_on_front(vm):
             return (f"{vm['name']} (VM {vm['id']}) is running and hands out "
@@ -1853,10 +1959,16 @@ def live_problem(text, backplane):
         return (f"{uplink_label(ups[0])} is a way around the router, and the "
                 f"router's DHCP is on that network")
     if not wan and (foreign_wan(text) or not (
-            find_routers() or bridge_members(WAN_BRIDGE))):
+            find_routers() or any(bridge_members(br) for br in wan_bridges()))):
         return None
     if ups and (why := router_danger()):
         return why
+    # Never allow two physical cards inside a single WAN bridge.
+    for br in wan_bridges():
+        cards = [n for n in bridge_members(br) if is_card(n)]
+        if len(cards) > 1:
+            return (f"{', '.join(uplink_label(n) for n in cards)} are both in "
+                    f"{br} - each WAN port needs its own bridge")
     return wrong_bridges(ups, wan, backplane) if has_bridge(text) else None
 
 
@@ -1866,8 +1978,12 @@ def mode_line(text, backplane):
     if wan:
         state = ("running" if vm["running"] else "NOT RUNNING") if vm else \
             "MISSING"
-        line = (f"router VM - {router_name()}, {state}, has "
-                f"{uplink_label(wan[0])}")
+        if len(wan) == 2:
+            ports_txt = (f"{uplink_label(wan[0])} (main) + "
+                         f"{uplink_label(wan[1])} (backup)")
+        else:
+            ports_txt = uplink_label(wan[0])
+        line = f"router VM - {router_name()}, {state}, has {ports_txt}"
     else:
         line = ("no router - front ports directly on "
                 + (uplink_label(ups[0]) if ups else "no uplink")
@@ -1885,12 +2001,22 @@ def net_opts(line, **change):
     return ",".join(f"{k}={val}" for k, val in opts)
 
 
+def _net_on(vm, netname, bridge, tag=None):
+    """True when vm's netN is on `bridge` with expected `tag` and not link_down."""
+    raw = vm["nets"].get(netname, "")
+    if not raw:
+        return False
+    opts = dict(kv.split("=", 1) for kv in raw.split(",") if "=" in kv)
+    if opts.get("bridge") != bridge or opts.get("link_down") == "1":
+        return False
+    if tag is None:
+        return opts.get("tag") is None
+    return opts.get("tag") in (None, tag)
+
+
 def router_on_front(vm):
     """Would this router answer DHCP in VLAN 1 of the front ports?"""
-    opts = dict(kv.split("=", 1) for kv in vm["nets"].get("net0", "").split(",")
-                if "=" in kv)
-    return (opts.get("bridge") == BRIDGE and opts.get("link_down") != "1"
-            and opts.get("tag") in (None, "1"))
+    return _net_on(vm, "net0", BRIDGE, tag="1")
 
 
 def refuse_if_router_live():
@@ -1983,7 +2109,10 @@ def set_network(old, new, backplane):
 
 def wrong_bridges(ups, wan, backplane):
     """Compares the live bridges with what they should hold. None if right."""
-    for bridge, want in ((BRIDGE, [backplane, *ups]), (WAN_BRIDGE, wan)):
+    checks = [(BRIDGE, [backplane, *ups])]
+    for idx, br in enumerate(wan_bridges()):
+        checks.append((br, [wan[idx]] if idx < len(wan) else []))
+    for bridge, want in checks:
         have = bridge_members(bridge)
         for n in want:
             if n not in have:
@@ -2158,27 +2287,169 @@ def blink_ports():
              f"and plug them in again to get a new address")
 
 
+def _gen_mac():
+    raw = os.urandom(3).hex()
+    return f"bc:24:11:{raw[0:2]}:{raw[2:4]}:{raw[4:6]}"
+
+
+def _net_mac(line):
+    m = re.search(r"(?:^|,)[^=,]+=([0-9a-fA-F:]{17})(?:,|$)", line or "")
+    return m.group(1).lower() if m else ""
+
+
+def router_outside_addresses(vmid):
+    """{netN: ["a.b.c.d/prefix", ...]} for the router's outside cards."""
+    vm = find_router() or {}
+    by_mac = {}
+    for netname in ("net1", "net2"):
+        mc = hexmac(_net_mac(vm.get("nets", {}).get(netname, "")))
+        if mc:
+            by_mac[mc] = netname
+    out = {}
+    if not by_mac:
+        return out
+    rc, raw = run(["timeout", "5", "qm", "guest", "cmd", vmid,
+                   "network-get-interfaces"])
+    if rc != 0:
+        return out
+    try:
+        for i in json.loads(raw):
+            netname = by_mac.get(hexmac(i.get("hardware-address")))
+            if not netname:
+                continue
+            for a in i.get("ip-addresses", []):
+                if a.get("ip-address-type") == "ipv4" and a.get("ip-address"):
+                    pfx = a.get("prefix")
+                    cidr = f"{a['ip-address']}/{pfx}" if pfx is not None \
+                        else f"{a['ip-address']}/32"
+                    out.setdefault(netname, []).append(cidr)
+    except (ValueError, TypeError, AttributeError):
+        pass
+    return out
+
+
 def router_outside_address(vmid, wait):
     """The router's own address on the GE0/x side, once its agent answers."""
-    mac = ((find_router() or {}).get("nets", {}).get("net1", "")
-           .split(",")[0].split("=")[-1])
     end = time.time() + wait
     while True:
-        rc, out = run(["timeout", "5", "qm", "guest", "cmd", vmid,
-                       "network-get-interfaces"])
-        if rc == 0:
-            try:
-                for i in json.loads(out):
-                    if hexmac(i.get("hardware-address")) != hexmac(mac):
-                        continue
-                    for a in i.get("ip-addresses", []):
-                        if a.get("ip-address-type") == "ipv4":
-                            return a["ip-address"]
-            except (ValueError, TypeError, AttributeError):
-                pass
+        addrs = router_outside_addresses(vmid).get("net1", [])
+        if addrs:
+            return addrs[0].split("/")[0]
         if time.time() > end:
             return None
         time.sleep(3)
+
+
+def subnet_overlap_warnings(lan_cidrs, wan_addrs):
+    """Human-readable warnings for overlapping WAN/WAN or WAN/LAN subnets."""
+    warnings = []
+    parsed_wan = []
+    for netname, cidrs in sorted(wan_addrs.items()):
+        lbl = "WAN1" if netname == "net1" else "WAN2" if netname == "net2" \
+            else netname
+        for c in cidrs:
+            try:
+                parsed_wan.append((lbl, ipaddress.ip_interface(c).network))
+            except ValueError:
+                continue
+    parsed_lan = []
+    for c in lan_cidrs or ():
+        try:
+            parsed_lan.append(ipaddress.ip_interface(c).network)
+        except ValueError:
+            continue
+    for i in range(len(parsed_wan)):
+        l1, n1 = parsed_wan[i]
+        for l2, n2 in parsed_wan[i + 1:]:
+            if l1 == l2 or n1.version != n2.version:
+                continue
+            if n1.overlaps(n2):
+                warnings.append(
+                    f"{l1} ({n1}) and {l2} ({n2}) overlap - routing cannot "
+                    f"tell the two outside networks apart")
+        for ln in parsed_lan:
+            if n1.version != ln.version:
+                continue
+            if n1.overlaps(ln):
+                warnings.append(
+                    f"{l1} ({n1}) overlaps the router's LAN ({ln})")
+    return warnings
+
+
+def _guest_run_script(vmid, script, wait=90):
+    """Run a POSIX sh script inside the router VM via qemu-guest-agent."""
+    end = time.time() + wait
+    last_err = "guest agent did not answer"
+    while True:
+        try:
+            p = subprocess.run(
+                ["qm", "guest", "exec", vmid, "--timeout", "30",
+                 "--pass-stdin", "1", "--", "sh"],
+                input=script, capture_output=True, text=True, timeout=45)
+            if p.returncode == 0:
+                try:
+                    res = json.loads(p.stdout)
+                except ValueError:
+                    return False, "unexpected non-JSON reply from qm guest exec"
+                if not isinstance(res, dict):
+                    return False, "unexpected reply format from qm guest exec"
+                if res.get("exited") == 0:
+                    return False, f"script still running (pid {res.get('pid')})"
+                if res.get("exitcode") == 0:
+                    return True, None
+                last_err = (res.get("err-data") or res.get("out-data")
+                            or f"exit {res.get('exitcode')}").strip()
+                return False, last_err
+            last_err = (p.stderr or p.stdout).strip()
+        except subprocess.TimeoutExpired:
+            return False, "qm guest exec timed out"
+        except (OSError, subprocess.SubprocessError) as e:
+            last_err = str(e)
+        if time.time() > end:
+            return False, last_err
+        time.sleep(3)
+
+
+def apply_guest_wan2(vmid, wan_mac, wan2_mac):
+    """Configure wan2 + encs-wan-check inside an existing router VM."""
+    if not os.path.exists(ROUTER_TOOL):
+        return False, f"{ROUTER_TOOL} not installed"
+    p = subprocess.run([ROUTER_TOOL, "wan2-config", wan_mac, wan2_mac],
+                       capture_output=True, text=True)
+    if p.returncode != 0:
+        return False, (p.stderr or p.stdout).strip()
+    return _guest_run_script(vmid, p.stdout, wait=90)
+
+
+def remove_guest_wan2(vmid):
+    """Remove wan2 + encs-wan-check inside an existing router VM."""
+    if not os.path.exists(ROUTER_TOOL):
+        return False, f"{ROUTER_TOOL} not installed"
+    p = subprocess.run([ROUTER_TOOL, "wan2-remove"],
+                       capture_output=True, text=True)
+    if p.returncode != 0:
+        return False, (p.stderr or p.stdout).strip()
+    return _guest_run_script(vmid, p.stdout, wait=60)
+
+
+def _router_lan_cidrs(vmid):
+    rc, raw = run(["timeout", "5", "qm", "guest", "cmd", vmid,
+                   "network-get-interfaces"])
+    if rc != 0:
+        return []
+    out = []
+    try:
+        for i in json.loads(raw):
+            if i.get("name") != "br-lan":
+                continue
+            for a in i.get("ip-addresses", []):
+                if a.get("ip-address-type") == "ipv4" and a.get("ip-address"):
+                    pfx = a.get("prefix")
+                    out.append(f"{a['ip-address']}/{pfx}" if pfx is not None
+                               else f"{a['ip-address']}/24")
+    except (ValueError, TypeError, AttributeError):
+        pass
+    return out
 
 
 def wait_for_address(vmid, seconds):
@@ -2199,14 +2470,38 @@ def cmd_router(args):
         text, bp = read(IFACES), backplane_nic()
         vm = find_router()
         print(f"  mode    : {mode_line(text, bp)}")
-        if vm and vm["running"] and parse_wan(text):
-            print(f"  outside : "
-                  f"{router_outside_address(vm['id'], 0) or 'unknown yet'}")
+        wan = parse_wan(text)
+        if vm and vm["running"] and wan:
+            addrs = router_outside_addresses(vm["id"])
+            main_a = addrs.get("net1", [])
+            print(f"  outside : {main_a[0] if main_a else 'unknown yet'}")
+            if len(wan) == 2:
+                bak_a = addrs.get("net2", [])
+                print(f"  backup  : {bak_a[0] if bak_a else 'unknown yet'}")
+            for wmsg in subnet_overlap_warnings(_router_lan_cidrs(vm["id"]),
+                                                addrs):
+                warn(wmsg)
         print(f"\n  {DIM}switch over: encs-switch-vnet router on | off"
               + ("   delete the VM: router delete" if vm else "") + OFF)
         return 0
     return {"on": router_on, "off": router_off,
             "delete": router_delete}[act](args)
+
+
+def _check_wan_nic(text, nic, role):
+    if nic and not iface_exists(nic):
+        sys.exit(f"ERROR: {nic}, which the router had ({role}), does not "
+                 f"exist on this host any more. Say which port it gets: "
+                 f"--wan GE0/0")
+    why = nic_conflict(text, nic)
+    master = f"/sys/class/net/{nic}/master"
+    allowed = {BRIDGE, *wan_bridges()}
+    if not why and os.path.exists(master):
+        owner = os.path.basename(os.path.realpath(master))
+        if owner not in allowed:
+            why = f"{owner} already uses it"
+    if why:
+        sys.exit(f"ERROR: the router cannot have {uplink_name(nic)}: {why}")
 
 
 def router_on(args):
@@ -2217,25 +2512,50 @@ def router_on(args):
     ports, ups, wan = uplink_ports(), parse_uplinks(text, bp), parse_wan(text)
     nic, err = (pick_uplink(args.wan or "GE0/0", ports, bp)
                 if args.wan or not wan + ups else ((wan + ups)[0], None))
-    if nic and not iface_exists(nic):
-        sys.exit(f"ERROR: {nic}, which the router had, does not exist on this "
-                 f"host any more. Say which port it gets: --wan GE0/0")
     if err or not nic:
         sys.exit(f"ERROR: {err or 'the router needs GE0/0 or GE0/1'}")
-    why = nic_conflict(text, nic)
-    master = f"/sys/class/net/{nic}/master"
-    if not why and os.path.exists(master):
-        owner = os.path.basename(os.path.realpath(master))
-        if owner not in (BRIDGE, WAN_BRIDGE):
-            why = f"{owner} already uses it"
-    if why:
-        sys.exit(f"ERROR: the router cannot have {uplink_name(nic)}: {why}")
-
-    if not wan and has_bridge(text, WAN_BRIDGE):
-        sys.exit(f"ERROR: {IFACES} has a {WAN_BRIDGE} that this tool did not "
-                 f"make. Rename it, or set ENCS_WAN_BRIDGE to another name.")
+    _check_wan_nic(text, nic, "main")
 
     vm = the_router()
+    wan2_arg = getattr(args, "wan2", None)
+    nic2 = None
+    explicit_remove_wan2 = False
+    if wan2_arg is not None:
+        nic2, err2 = pick_uplink(wan2_arg, ports, bp)
+        if err2:
+            sys.exit(f"ERROR: {err2}")
+        if nic2 is None:
+            explicit_remove_wan2 = True
+    elif len(wan) == 2:
+        if nic == wan[1]:
+            nic2 = wan[0]
+        else:
+            nic2 = wan[1]
+    elif vm and "net2" in vm["nets"]:
+        # Preserve 2-WAN across router off -> router on round-trip. Never
+        # silently delete net2 just because a second port wasn't found.
+        others = [n for _, n in ports if n != nic and iface_exists(n)]
+        if others:
+            nic2 = others[0]
+        else:
+            sys.exit(f"ERROR: {router_name()} has a backup card (net2), but "
+                     f"no second port was found.\n       Pass --wan2 <PORT> "
+                     f"to choose one, or --wan2 none to remove the backup.")
+    if nic2:
+        if nic2 == nic:
+            sys.exit(f"ERROR: main and backup WAN must be different ports "
+                     f"(both selected {uplink_label(nic)})")
+        _check_wan_nic(text, nic2, "backup")
+
+    want_wan = [nic, nic2] if nic2 else [nic]
+    managed_wans = set(_managed_wan_stanzas(text))
+    for idx in range(len(want_wan)):
+        br = wan_bridge_for(idx)
+        if br not in managed_wans and has_bridge(text, br):
+            sys.exit(f"ERROR: {IFACES} has a {br} that this tool did not "
+                     f"make. Rename it, or set ENCS_WAN_BRIDGE / "
+                     f"ENCS_WAN2_BRIDGE to another name.")
+
     if not vm:
         lan, why = lan_address(args.lan or lan_default())
         if why:
@@ -2243,6 +2563,8 @@ def router_on(args):
         if args.lan or lan != LAN_DEFAULTS[0]:
             args.lan = lan
     make = ["--isolate"] if args.isolate else []
+    if nic2 and not vm:
+        make.append("--wan2")
     for opt, val in (("--lan", args.lan), ("--manage-from", args.manage_from)):
         make += [opt, val] if val else []
     if vm and make:
@@ -2255,16 +2577,26 @@ def router_on(args):
     if vm and not vm["disk"]:
         sys.exit(f"ERROR: {router_name()} has no disk. Delete it and make a "
                  f"new one: encs-switch-vnet router delete")
-    if not vm and guests_on(WAN_BRIDGE):
-        sys.exit(f"ERROR: VM {', '.join(guests_on(WAN_BRIDGE))} is running on "
-                 f"{WAN_BRIDGE} already, as a router does.\n       If it is "
-                 f"the one this tool made, put the line '{ROUTER_MARK}' back "
-                 f"in its notes.")
+    if not vm:
+        for br in wan_bridges():
+            if guests_on(br):
+                sys.exit(f"ERROR: VM {', '.join(guests_on(br))} is running on "
+                         f"{br} already, as a router does.\n       If it is "
+                         f"the one this tool made, put the line "
+                         f"'{ROUTER_MARK}' back in its notes.")
     if not vm and not os.path.exists(ROUTER_TOOL):
         sys.exit(f"ERROR: {ROUTER_TOOL} is not installed - re-run install.sh "
                  f"from the host bundle")
-    if vm and vm["running"] and wan == [nic] and not ups \
-            and not wrong_bridges([], [nic], bp) and router_on_front(vm):
+
+    had_net2 = bool(vm and "net2" in vm["nets"])
+    adding_wan2 = bool(vm and nic2 and not had_net2)
+    removing_wan2 = bool(vm and explicit_remove_wan2 and had_net2)
+    nics_ok = (vm and router_on_front(vm)
+               and _net_on(vm, "net1", WAN_BRIDGE)
+               and (not nic2 or _net_on(vm, "net2", WAN2_BRIDGE)))
+    if vm and vm["running"] and wan == want_wan and not ups \
+            and not wrong_bridges([], want_wan, bp) and nics_ok \
+            and not adding_wan2 and not removing_wan2:
         print(f"  nothing to do - {mode_line(text, bp)}")
         return 0
 
@@ -2280,12 +2612,14 @@ def router_on(args):
                  "router would hand out addresses there.\n       Unplug that "
                  "cable first. Nothing changed.")
 
-    new = compose(text, bp, parse_vnets(text), [], [nic])[0]
+    new = compose(text, bp, parse_vnets(text), [], want_wan)[0]
     label = uplink_label(nic)
+    label2 = uplink_label(nic2) if nic2 else None
     with plan_shown(args):
         say("Switching to: router VM")
+        wan_desc = f"{label} (main) + {label2} (backup)" if label2 else label
         print(f"    GE1/x - switch - {vm['name'] if vm else 'new router VM'} - "
-              f"{label} - your network or modem\n")
+              f"{wan_desc} - your network or modem\n")
         print(f"  router     {router_name() if vm else 'a new VM, OpenWrt'}")
         if not vm:
             print(f"  its address {args.lan or LAN_DEFAULTS[0]}, and it hands out "
@@ -2301,7 +2635,15 @@ def router_on(args):
         if mates:
             print(f"  also       {', '.join(mates)} move behind it, being on "
                   f"{BRIDGE} without a tag")
-        print(f"  outside    {label}, {link_word(nic)}. Nothing else uses it.")
+        if label2:
+            print(f"  main WAN   {label}, {link_word(nic)} ({WAN_BRIDGE}).")
+            print(f"  backup WAN {label2}, {link_word(nic2)} ({WAN2_BRIDGE}).")
+            if adding_wan2:
+                print(f"  keeping    all existing router settings (adds net2)")
+        else:
+            print(f"  outside    {label}, {link_word(nic)}. Nothing else uses it.")
+            if removing_wan2:
+                print(f"  removing   backup WAN (net2 / {WAN2_BRIDGE})")
         print("\n  Devices on those ports lose their connection for a moment and "
               "get a new address.")
         warn("from now on, never cable a GE1/x port to your own network: the "
@@ -2325,25 +2667,37 @@ def router_on(args):
         # That took a while. The GUI may have changed something since.
         refuse_if_staged(args)
 
+    new_wan2_mac = None
     with no_interrupt():
         if vm["running"]:
             say(f"Stopping {vm['name']}")
             if not stop_vm(vm["id"]):
                 sys.exit(f"ERROR: {router_name()} did not stop. The network "
                          f"is as it was.")
-        say(f"Giving {label} to the router")
+        say(f"Giving {wan_desc} to the router")
         why = set_network(text, new, bp) if (
-            new != text or wrong_bridges([], [nic], bp)) else None
+            new != text or wrong_bridges([], want_wan, bp)) else None
         if why:
             sys.exit(f"ERROR: {why}.\n       The router is off.")
 
         say(f"Starting {vm['name']}")
-        qm_set(vm["id"],
-               "--net0", net_opts(vm["nets"]["net0"], bridge=BRIDGE, tag="1",
-                                  link_down=None),
-               "--net1", net_opts(vm["nets"]["net1"], bridge=WAN_BRIDGE,
-                                  tag=None, link_down=None),
-               "--onboot", "1")
+        net_args = [
+            "--net0", net_opts(vm["nets"]["net0"], bridge=BRIDGE, tag="1",
+                               link_down=None),
+            "--net1", net_opts(vm["nets"]["net1"], bridge=WAN_BRIDGE,
+                               tag=None, link_down=None),
+            "--onboot", "1",
+        ]
+        if adding_wan2:
+            new_wan2_mac = _gen_mac()
+            net_args += ["--net2", f"virtio={new_wan2_mac},bridge={WAN2_BRIDGE}"]
+        elif nic2 and had_net2:
+            net_args += ["--net2", net_opts(vm["nets"]["net2"],
+                                            bridge=WAN2_BRIDGE,
+                                            tag=None, link_down=None)]
+        elif removing_wan2:
+            net_args += ["--delete", "net2"]
+        qm_set(vm["id"], *net_args)
         cmd_startup(argparse.Namespace(quiet=True, fix=True, delay=90))
         rc, out = qm("start", vm["id"])
     if rc != 0:
@@ -2351,10 +2705,35 @@ def router_on(args):
                  f"front ports have no internet until it does. To go back: "
                  f"encs-switch-vnet router off")
     print("  started, waiting for it to come up (Ctrl+C skips the wait)")
-    # It answers DHCP after some 20 seconds. Its address is known only when
-    # its guest agent runs, which a new one has yet to download - and nobody
-    # on the front ports should have to wait for that.
     addr, patient = wait_for_address(vm["id"], 30)
+    if adding_wan2 and new_wan2_mac:
+        wan1_mac = _net_mac(vm["nets"]["net1"])
+        if not patient:
+            warn("skipped backup WAN setup inside the VM. Run it later:\n"
+                 f"    {ROUTER_TOOL} wan2-config {wan1_mac} {new_wan2_mac} "
+                 f"| qm guest exec {vm['id']} --pass-stdin 1 -- sh")
+        else:
+            say(f"Setting up backup WAN ({label2}) inside {vm['name']}")
+            ok, gerr = apply_guest_wan2(vm["id"], wan1_mac, new_wan2_mac)
+            if ok:
+                print(f"  backup WAN configured (metric 20 + failover check)")
+            else:
+                warn(f"could not finish backup WAN setup inside {vm['name']}: "
+                     f"{gerr}\n    Retry with:  {ROUTER_TOOL} wan2-config "
+                     f"{wan1_mac} {new_wan2_mac} | qm guest exec {vm['id']} "
+                     f"--pass-stdin 1 -- sh")
+    elif removing_wan2:
+        if not patient:
+            warn("skipped backup WAN cleanup inside the VM. Run it later:\n"
+                 f"    {ROUTER_TOOL} wan2-remove | qm guest exec {vm['id']} "
+                 f"--pass-stdin 1 -- sh")
+        else:
+            say(f"Removing backup WAN config inside {vm['name']}")
+            ok, gerr = remove_guest_wan2(vm["id"])
+            if not ok:
+                warn(f"could not remove wan2 inside {vm['name']}: {gerr}\n"
+                     f"    Retry with:  {ROUTER_TOOL} wan2-remove | qm guest "
+                     f"exec {vm['id']} --pass-stdin 1 -- sh")
     blink_ports()
     if patient and not addr:
         if made:
@@ -2371,6 +2750,10 @@ def router_on(args):
     else:
         print(f"  It has not reported an address on {label} yet. Look with:  "
               f"encs-switch-vnet router")
+    if nic2:
+        addrs = router_outside_addresses(vm["id"])
+        for wmsg in subnet_overlap_warnings(_router_lan_cidrs(vm["id"]), addrs):
+            warn(wmsg)
     if made:
         print(f"  {YELLOW}its password is shown above, after 'login', and "
               f"nowhere else - write it down now{OFF}")
@@ -2381,7 +2764,21 @@ def router_on(args):
 def router_off(args):
     bp, text = backplane_nic(), read(IFACES)
     wan, ups, vm = parse_wan(text), parse_uplinks(text, bp), the_router()
-    want = [] if args.no_uplink else (wan[:1] or ups)
+    ports = uplink_ports()
+    uplink_pick = getattr(args, "uplink", None)
+    if args.no_uplink:
+        want = []
+    elif uplink_pick:
+        picked, err = pick_uplink(uplink_pick, ports, bp)
+        if err:
+            sys.exit(f"ERROR: {err}")
+        if picked:
+            _check_wan_nic(text, picked, "uplink")
+        want = [picked] if picked else []
+    else:
+        # Never put both WAN ports into swbr0 together (loop / joined networks).
+        # When already in no-router mode, leave a user's existing uplinks alone.
+        want = wan[:1] or ups
     nic = want[0] if want else None
     # Goes by the live bridges too: one that was interrupted has the new file
     # already, and still needs the rest.
@@ -2395,15 +2792,17 @@ def router_off(args):
                  f"host any more. Use: encs-switch-vnet router off "
                  f"--no-uplink\n       and then: encs-switch-vnet uplink "
                  f"GE0/0")
-    others = [i for i in guests_on(WAN_BRIDGE) if not vm or i != vm["id"]]
-    if others:
-        sys.exit(f"ERROR: VM {', '.join(others)} is running on {WAN_BRIDGE}, "
-                 f"as a router does, and is not one this tool knows.\n"
-                 f"       Shut it down first. If it is the router this tool "
-                 f"made, its notes lost the line '{ROUTER_MARK}'.\n"
-                 f"       Nothing changed.")
+    for br in wan_bridges():
+        others = [i for i in guests_on(br) if not vm or i != vm["id"]]
+        if others:
+            sys.exit(f"ERROR: VM {', '.join(others)} is running on {br}, "
+                     f"as a router does, and is not one this tool knows.\n"
+                     f"       Shut it down first. If it is the router this "
+                     f"tool made, its notes lost the line '{ROUTER_MARK}'.\n"
+                     f"       Nothing changed.")
     if foreign_wan(text):
-        sys.exit(f"ERROR: {IFACES} has a {WAN_BRIDGE} that this tool did not "
+        fbr = ", ".join(foreign_wan_bridges(text))
+        sys.exit(f"ERROR: {IFACES} has a {fbr} that this tool did not "
                  f"make. Nothing changed.")
     new = compose(text, bp, parse_vnets(text), want, [])[0]
 
@@ -2413,6 +2812,12 @@ def router_off(args):
             print(f"    GE1/x - switch - {uplink_label(nic)} - your network\n")
             print(f"  The front ports join the network cabled to "
                   f"{uplink_label(nic)}, and get their addresses there.")
+            if len(wan) == 2:
+                other = [n for n in wan if n != nic]
+                if other:
+                    print(f"  {uplink_label(other[0])} is left unused "
+                          f"(never joined to {BRIDGE} together with "
+                          f"{uplink_label(nic)}).")
             warn(f"if {uplink_label(nic)} goes straight to a modem, that puts "
                  f"them on the internet with no firewall.\n    In that case use: "
                  f"encs-switch-vnet router off --no-uplink")
@@ -2440,7 +2845,7 @@ def router_off(args):
             # With its cables unplugged it stays harmless even if somebody
             # starts it by hand later.
             qm_set(vm["id"], "--onboot", "0", *(
-                x for n in ("net0", "net1") if n in vm["nets"]
+                x for n in ("net0", "net1", "net2") if n in vm["nets"]
                 for x in (f"--{n}", net_opts(vm["nets"][n], link_down="1"))))
         say(f"Joining the front ports to {uplink_label(nic)}" if nic
             else "Taking the uplink out")
@@ -2910,8 +3315,14 @@ def main():
                    choices=("status", "on", "off", "delete"),
                    help="default: status")
     s.add_argument("--wan", metavar="PORT",
-                   help="on: the port the router gets, GE0/0 or GE0/1 "
+                   help="on: main port the router gets, GE0/0 or GE0/1 "
                         "(default: the current uplink)")
+    s.add_argument("--wan2", metavar="PORT",
+                   help="on: backup port for failover (GE0/0, GE0/1, or none "
+                        "to remove)")
+    s.add_argument("--uplink", metavar="PORT",
+                   help="off: which WAN port joins the front ports when both "
+                        "are in use (default: the main port)")
     s.add_argument("--lan", metavar="ADDRESS",
                    help="on, new VM: its address behind it "
                         "(default 10.54.0.1/24)")

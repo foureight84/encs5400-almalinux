@@ -1908,6 +1908,67 @@ on a 5412, Proxmox 9.2, 2026-12-31:
 - Deleting the last VLAN and saving left `20-vlans.xml` behind, so a power-off brought the VLAN back.
   `15-lag.xml` had the same hole. Both are removed now (`SAVED_FILES`), unless the switch gave no answer.
 
+### Link tracking & dual WAN (0.2.5-rc6, measured 2027-01-01)
+
+- **Virtual NIC carrier stays up when `GE0/x` loses link (confirmed on ENCS 5412 / PVE / QEMU 11.0.3):**
+  with `GE0/0` unplugged, host `nic0` read `carrier=0 oper=down`, `wanbr0` stayed `carrier=1 oper=up`
+  (held up by `tap910i1`), and VM 910's `eth1` stayed `carrier=1 oper=up` holding `192.168.1.49/24` and
+  its default route. `encs-link-watch` mirrors the **physical** NIC's carrier (never the bridge's) to
+  the VM card using native QMP `set_link` without modifying `link_down=1` in the VM config.
+  - Verified live: unplugging `GE0/0` dropped `eth1` to `carrier=0 oper=down` and withdrew its IP/route;
+    replugging restored `carrier=1 oper=up` and `192.168.1.49/24` automatically.
+  - In no-router mode (`encs-link-watch --status`: `no managed WAN bridges`), it does nothing.
+  - **Post-0.2.5 idea (front-port `track-state`):** the same QMP `set_link` mechanism could mirror switch
+    `gi0`–`gi7` `linkState` onto VM cards attached to `swbr0` (Cisco's `track-state` equivalent). Not part
+    of 0.2.5.
+- **`mwan3` on OpenWrt 25.12.7:** `mwan3-2.12.0-r3` in `openwrt-25.12` depends on `+ip +ipset +iptables
+  +ip6tables +iptables-mod-conntrack-extra +iptables-mod-ipopt +rpcd-mod-ucode +jshn` (not native
+  `nftables`/`firewall4`). Instead, dual WAN uses plain route metrics (`wan` `metric 10`, `wan2`
+  `metric 20`) plus a small POSIX `sh` `procd` script (`/usr/sbin/encs-wan-check`) that raises `wan` to
+  `metric 30` when pings over `wan` fail. No extra packages required.
+- **Dual WAN live results (`GE0/0` = home `192.168.1.49/24`, `GE0/1` = MikroTik wireless bridge `192.168.88.253/24`):**
+  - Stock NFVIS mapping kept: `wanbr0`=`GE0/0` (`net1`, main), `wanbr1`=`GE0/1` (`net2`, backup).
+  - Upgraded VM 910 in place without resetting settings or losing the `GE1/7` device lease (`10.54.0.129`).
+  - DHCP isolation verified with raw DHCP DISCOVER: `wanbr0` answered only by `192.168.1.1`; `wanbr1`
+    answered only by `192.168.88.1`.
+  - `router off` → `router on` round-trip left `GE0/1` out of `swbr0`, set `link_down=1` on all 3 cards,
+    and restored both WANs automatically.
+  - Cable-unplug failover/failback (3 tries): failover **< 1 s** (all 3), failback **6.7 s / 2.1 s / 2.2 s**.
+  - Cold power-off with both WANs up (2027-01-01): Proxmox SSH `+390 s` after power-in. Counted from PVE SSH:
+    `encs-link-watch` `+5 s`, VM 900 `+15 s`, VM 910 `+101 s`, WAN1 (`192.168.1.49/24`) + WAN2
+    (`192.168.88.253/24`) + `encs-wan-check` `+126 s`, switch reachable `+136 s`. Both WANs and
+    `encs-link-watch` came back automatically (`net1` and `net2` synced 1 s after a transient boot-time
+    QMP timeout).
+  - **Bug found by cold boot:** `encs-switch-replay.service`'s `ExecStartPre` waited only for ICMP ping;
+    ping answered before TCP `443` was listening, so `--apply` exited 1 with `Connection refused` and left
+    all 8 front ports disabled. Fixed by waiting for TCP `169.254.1.0:443` instead of ping.
+  - Not yet tested live: dead upstream provider behind a still-linked router/modem (`encs-wan-check`
+    verified running and filtering `@.route[@.target="0.0.0.0" && @.mask=0].nexthop`).
+
+### LLDP / CDP neighbour tables (0.2.5-rc6, measured 2027-01-01)
+
+Sending synthetic LLDP (`01:80:c2:00:00:0e`, EtherType `0x88cc`) and CDP v2 (`01:00:0c:cc:cc:cc`,
+SNAP `aa:aa:03:00:00:0c:20:00`) frames from `nic5` populated all three switch tables on `te2` without
+changing any switch settings (`LLDPEnabled=1`, `CDPGlobalSetting.enbl=1`, `te2` already had LLDP
+`portState=3` and CDP `enbl=1`):
+
+- **`LLDPMEDNeighborList`** (`NeighborEntry`): `interfaceName`, `neighborID`, `deviceID`,
+  `advertisedPortID`, `TTL`, `portDescription`, `systemName`, `systemDescription`,
+  `systemCapabilitiesSupported`/`Enabled` (LSB-first bitstring: `0010100000000000` for `0x0014` =
+  bridge + router), `InvntryMfrName`/`ModelName`/`SerNo`/`SWRev`, and nested
+  `<MngAddrList><AddrEntry><addr>…</addr></AddrEntry></MngAddrList>`.
+- **`LLDPNeighborDot3List`** (`NeighborEntry`): joined by `(interfaceName, neighborID)`; carries
+  `pwrClass`, `pwrType`, `pwrSource`, `pwrPriority`, `pwrPseAllocatedPowerValue`,
+  `pwrPdRequestedPowerValue`, `maxFrmSize`, `linkAggStatus`, `pwr4pair*`.
+- **`CDPNeighborList`** (`Entry`): `interfaceName`, `remDeviceID`, `TTL`, `capability` (LSB-first
+  bitstring: `11010000…` for `0x0000000b` = router + tb-bridge + switch), `platform`, `remPortID`,
+  `remOSVer`, `addr` (`ffffffff` when absent), `nativeVLANID`, `duplex` (`3` observed for advertised
+  full-duplex), `VTPMgmtDomain`, `powerConsumption`, and nested `<AddressList>`.
+- **Host side (`GE0/0`, `GE0/1`):** frames on those ports reach the host rather than the switch ASIC,
+  so `encs-switch-tui` runs a best-effort `AF_PACKET` listener while open as root on Linux.
+- **Verified live on `pve-encs`:** `encs-switch-tui --neighbors` and `--neighbors --redact` both
+  displayed the `te2` CDP and LLDP entries with `192.0.2.1` (and `<redacted>` under `--redact`).
+
 **The management VLAN has to move onto that bridge.** `install.sh` put `sw2363` directly on the
 backplane NIC; once that NIC is a bridge port, a VLAN subinterface *of the NIC* receives nothing —
 the bridge consumes the frames first. So `sw2363` gets re-parented onto the bridge, and the bridge

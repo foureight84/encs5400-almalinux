@@ -15,6 +15,7 @@
 #   --name ENCS-OpenWRT its host name, and the VM's name
 #   --id 910            VM number. Without it, 910 or the next free one.
 #   --isolate           devices behind it reach the internet, not your network
+#   --wan2              add a second outside card (net2 on wanbr1) for failover
 #   --manage-from CIDR  allow its web page and SSH from there, for instance
 #                       192.168.1.0/24. Otherwise only from behind it.
 #   --packages "a b"    extra OpenWrt packages, installed at the first start
@@ -45,7 +46,7 @@ marked() { sed '/^\[/q' "$CONFS/$1.conf" 2>/dev/null | grep -E "^#$MARK[[:space:
 say() { echo "==> $*"; }
 die() { echo "ERROR: $*" >&2; exit 1; }
 
-id='' lan='' name=ENCS-OpenWRT out='' isolate=0 manage='' storage=''
+id='' lan='' name=ENCS-OpenWRT out='' isolate=0 wan2=0 manage='' storage=''
 made='' mnt='' loop='' work=''     # what cleanup undoes: never from the environment
 memory=256 yes=0 packages='qemu-ga luci-proto-wireguard'
 
@@ -60,6 +61,7 @@ parse() {
     while [ $# -gt 0 ]; do
         case "$1" in
             --isolate) isolate=1; shift; continue ;;
+            --wan2)    wan2=1; shift; continue ;;
             --yes|-y)  yes=1; shift; continue ;;
         esac
         [ $# -ge 2 ] || die "$1 needs a value"
@@ -102,14 +104,15 @@ confirm() {
 }
 
 # Runs once inside the router, before its network starts.
-first_boot() {  # first_boot <lan mac> <wan mac>
+first_boot() {  # first_boot <lan mac> <wan mac> [wan2 mac]
+    local lm=$1 wm=$2 w2m=${3:-}
     cat <<EOF
 #!/bin/sh
 # Written by encs-router-vm.
 # Find the cards by address, not by order. Mixing them up would put this
 # router's DHCP server on your own network.
-nic() { for d in /sys/class/net/eth*; do [ "\$(cat \$d/address)" = "\$1" ] && basename \$d; done; }
-LAN=\$(nic $1); WAN=\$(nic $2)
+nic() { for d in /sys/class/net/eth*; do [ "\$(cat \$d/address)" = "\$1" ] && basename \$d; done; return 0; }
+LAN=\$(nic $lm); WAN=\$(nic $wm)
 uci set system.@system[0].hostname='$name'
 for o in ipaddr netmask ip6assign; do uci -q delete network.lan.\$o; done
 if [ -n "\$LAN" ] && [ -n "\$WAN" ]; then
@@ -118,6 +121,28 @@ if [ -n "\$LAN" ] && [ -n "\$WAN" ]; then
     uci set network.lan.ipaddr='$lan'
     for i in wan wan6; do uci set network.\$i=interface; uci set network.\$i.device="\$WAN"; done
     uci set network.wan.proto='dhcp'; uci set network.wan6.proto='dhcpv6'
+EOF
+    if [ -n "$w2m" ]; then
+        cat <<EOF
+    WAN2=\$(nic $w2m)
+    if [ -n "\$WAN2" ]; then
+        uci set network.wan.metric='10'
+        uci set network.wan6.metric='10'
+        for i in wan2 wan2_6; do uci set network.\$i=interface; uci set network.\$i.device="\$WAN2"; done
+        uci set network.wan2.proto='dhcp'; uci set network.wan2.metric='20'
+        uci set network.wan2_6.proto='dhcpv6'; uci set network.wan2_6.metric='20'
+        for z in \$(uci show firewall | sed -n "s/^\(firewall\.[^=]*\)\.name='wan'$/\1/p"); do
+            uci -q del_list "\$z.network=wan2"
+            uci -q del_list "\$z.network=wan2_6"
+            uci add_list "\$z.network=wan2"
+            uci add_list "\$z.network=wan2_6"
+        done
+    else
+        logger -t encs-router "backup WAN card ($w2m) not found"
+    fi
+EOF
+    fi
+    cat <<'EOF'
 else
     uci set network.lan.proto='none'
     logger -t encs-router "network cards not found, LAN left off"
@@ -176,6 +201,172 @@ start() {
 EOF
 }
 
+# Keeps main WAN (metric 10) vs backup WAN (metric 20) healthy even when the
+# upstream provider dies behind a still-linked modem/router.
+wan_check_service() {
+    cat <<'EOF'
+#!/bin/sh /etc/rc.common
+START=98
+USE_PROCD=1
+start_service() {
+    procd_open_instance
+    procd_set_param command /usr/sbin/encs-wan-check
+    procd_set_param respawn
+    procd_close_instance
+}
+EOF
+}
+
+wan_check_script() {
+    cat <<'EOF'
+#!/bin/sh
+# Failover probe for dual WAN (main=wan metric 10, backup=wan2 metric 20).
+# When main stops answering, raises main's default route to FAIL_METRIC (30)
+# so traffic moves to wan2 without bouncing wan or losing its DHCP lease.
+# Restores metric 10 once main answers again.
+MAIN_IF=wan
+BACKUP_IF=wan2
+MAIN_METRIC=10
+FAIL_METRIC=30
+TARGETS="1.1.1.1 8.8.8.8"
+INTERVAL=3
+FAIL_COUNT=2
+OK_COUNT=2
+[ -r /etc/encs-wan-check.conf ] && . /etc/encs-wan-check.conf
+
+fails=0
+oks=0
+failed=0
+last_gw=""
+
+get_info() {
+    st=$(ubus call "network.interface.$MAIN_IF" status 2>/dev/null) || return 1
+    up=$(printf '%s' "$st" | jsonfilter -e '@.up' 2>/dev/null)
+    [ "$up" = "true" ] || return 1
+    DEV=$(printf '%s' "$st" | jsonfilter -e '@.l3_device' 2>/dev/null)
+    GW=$(printf '%s' "$st" | jsonfilter -e '@.route[@.target="0.0.0.0" && @.mask=0].nexthop' 2>/dev/null | head -n1)
+    [ -n "$DEV" ] && [ -n "$GW" ] && [ "$GW" != "0.0.0.0" ]
+}
+
+probe_ok() {
+    [ "$(cat "/sys/class/net/$DEV/carrier" 2>/dev/null)" = "1" ] || return 1
+    for t in $TARGETS; do
+        ping -c 1 -W 2 -I "$DEV" "$t" >/dev/null 2>&1 && return 0
+    done
+    return 1
+}
+
+apply_metric() {
+    want=$1 drop=$2
+    if [ -n "$last_gw" ] && [ "$last_gw" != "$GW" ]; then
+        ip route del default via "$last_gw" dev "$DEV" metric "$drop" >/dev/null 2>&1 || true
+    fi
+    ip route replace default via "$GW" dev "$DEV" metric "$want" >/dev/null 2>&1 || true
+    ip route del default via "$GW" dev "$DEV" metric "$drop" >/dev/null 2>&1 || true
+    last_gw="$GW"
+}
+
+while :; do
+    if get_info; then
+        if probe_ok; then
+            fails=0
+            oks=$((oks + 1))
+            if [ "$failed" = 1 ] && [ "$oks" -ge "$OK_COUNT" ]; then
+                apply_metric "$MAIN_METRIC" "$FAIL_METRIC"
+                logger -t encs-wan-check "$MAIN_IF ($DEV) recovered -> metric $MAIN_METRIC"
+                failed=0
+            fi
+        else
+            oks=0
+            fails=$((fails + 1))
+            if [ "$failed" = 0 ] && [ "$fails" -ge "$FAIL_COUNT" ]; then
+                apply_metric "$FAIL_METRIC" "$MAIN_METRIC"
+                logger -t encs-wan-check "$MAIN_IF ($DEV) unreachable -> metric $FAIL_METRIC (backup $BACKUP_IF takes over)"
+                failed=1
+            elif [ "$failed" = 1 ]; then
+                # netifd may re-add metric 10 after a DHCP renew.
+                apply_metric "$FAIL_METRIC" "$MAIN_METRIC"
+            fi
+        fi
+    else
+        fails=0
+        oks=0
+    fi
+    sleep "$INTERVAL"
+done
+EOF
+}
+
+# Idempotent script to add/update wan2 on an existing router VM without
+# resetting LAN, password, SSH keys, or user firewall rules.
+wan2_config() {  # wan2_config <wan mac> <wan2 mac>
+    local wm w2m
+    wm=$(printf '%s' "$1" | tr 'A-F' 'a-f')
+    w2m=$(printf '%s' "$2" | tr 'A-F' 'a-f')
+    cat <<EOF
+#!/bin/sh
+set -e
+nic() { for d in /sys/class/net/eth*; do [ "\$(cat \$d/address)" = "\$1" ] && basename \$d; done; return 0; }
+WAN=\$(nic $wm)
+WAN2=\$(nic $w2m)
+[ -n "\$WAN" ] || { echo "ERROR: primary WAN card $wm not found" >&2; exit 1; }
+[ -n "\$WAN2" ] || { echo "ERROR: backup WAN card $w2m not found" >&2; exit 1; }
+[ "\$WAN" != "\$WAN2" ] || { echo "ERROR: wan and wan2 matched same interface" >&2; exit 1; }
+uci set network.wan.device="\$WAN"
+uci set network.wan.metric='10'
+if uci -q get network.wan6 >/dev/null; then
+    uci set network.wan6.device="\$WAN"
+    uci set network.wan6.metric='10'
+fi
+for i in wan2 wan2_6; do uci set network.\$i=interface; uci set network.\$i.device="\$WAN2"; done
+uci set network.wan2.proto='dhcp'; uci set network.wan2.metric='20'
+uci set network.wan2_6.proto='dhcpv6'; uci set network.wan2_6.metric='20'
+for z in \$(uci show firewall | sed -n "s/^\(firewall\.[^=]*\)\.name='wan'$/\1/p"); do
+    uci -q del_list "\$z.network=wan2"
+    uci -q del_list "\$z.network=wan2_6"
+    uci add_list "\$z.network=wan2"
+    uci add_list "\$z.network=wan2_6"
+done
+uci commit network
+uci commit firewall
+cat > /usr/sbin/encs-wan-check <<'ENCS_WC'
+$(wan_check_script)
+ENCS_WC
+cat > /etc/init.d/encs-wan-check <<'ENCS_WCS'
+$(wan_check_service)
+ENCS_WCS
+chmod 755 /usr/sbin/encs-wan-check /etc/init.d/encs-wan-check
+/etc/init.d/encs-wan-check enable
+/etc/init.d/network reload
+/etc/init.d/firewall reload
+/etc/init.d/encs-wan-check restart
+EOF
+}
+
+wan2_remove() {
+    cat <<'EOF'
+#!/bin/sh
+set -e
+if [ -x /etc/init.d/encs-wan-check ]; then
+    /etc/init.d/encs-wan-check stop >/dev/null 2>&1 || true
+    /etc/init.d/encs-wan-check disable >/dev/null 2>&1 || true
+fi
+rm -f /usr/sbin/encs-wan-check /etc/init.d/encs-wan-check /etc/encs-wan-check.conf
+for i in wan2 wan2_6; do uci -q delete "network.$i" || true; done
+uci -q delete network.wan.metric || true
+uci -q delete network.wan6.metric || true
+for z in $(uci show firewall | sed -n "s/^\(firewall\.[^=]*\)\.name='wan'$/\1/p"); do
+    uci -q del_list "$z.network=wan2" || true
+    uci -q del_list "$z.network=wan2_6" || true
+done
+uci commit network
+uci commit firewall
+ip route del default metric 30 >/dev/null 2>&1 || true
+/etc/init.d/network reload
+/etc/init.d/firewall reload
+EOF
+}
+
 # Installs the packages once there is internet, then switches itself off.
 package_service() {
     cat <<'EOF'
@@ -213,8 +404,8 @@ cleanup() {
     [ -z "${made:-}" ] || { echo "Removing the unfinished VM $made" >&2; qm destroy "$made" --purge >/dev/null 2>&1; }
 }
 
-prepare_image() {   # prepare_image <lan mac> <wan mac> <password>; sets $disk
-    local hash
+prepare_image() {   # prepare_image <lan mac> <wan mac> <password> [wan2 mac]; sets $disk
+    local hash w2m=${4:-}
     mkdir -p "$CACHE"
     if ! echo "$SHA  $CACHE/$IMG" | sha256sum -c --status 2>/dev/null; then
         say "Downloading OpenWrt $VER"
@@ -234,7 +425,7 @@ prepare_image() {   # prepare_image <lan mac> <wan mac> <password>; sets $disk
     resize2fs "${loop}p2" >/dev/null 2>&1 || die "could not enlarge the file system"
     mount "${loop}p2" "$mnt" || die "could not open the image"
 
-    first_boot "$1" "$2" > "$mnt/etc/uci-defaults/99-encs-router"
+    first_boot "$1" "$2" "$w2m" > "$mnt/etc/uci-defaults/99-encs-router"
     package_service > "$mnt/etc/init.d/encs-packages"
     package_job > "$mnt/usr/sbin/encs-packages"
     agent_port > "$mnt/etc/init.d/encs-agent-port"
@@ -243,6 +434,12 @@ prepare_image() {   # prepare_image <lan mac> <wan mac> <password>; sets $disk
     # list of services to start has been made, and this would wait a reboot.
     ln -s ../init.d/encs-packages "$mnt/etc/rc.d/S99encs-packages"
     ln -s ../init.d/encs-agent-port "$mnt/etc/rc.d/S95encs-agent-port"
+    if [ -n "$w2m" ]; then
+        wan_check_service > "$mnt/etc/init.d/encs-wan-check"
+        wan_check_script > "$mnt/usr/sbin/encs-wan-check"
+        chmod 755 "$mnt/etc/init.d/encs-wan-check" "$mnt/usr/sbin/encs-wan-check"
+        ln -s ../init.d/encs-wan-check "$mnt/etc/rc.d/S98encs-wan-check"
+    fi
     hash=$(openssl passwd -6 -stdin <<< "$3") || die "could not set the password"
     sed -i "s|^root:[^:]*:|root:$hash:|" "$mnt/etc/shadow"
     grep -qF "$hash" "$mnt/etc/shadow" || die "could not set the password"
@@ -262,10 +459,12 @@ mac() { printf 'bc:24:11:%s' "$(openssl rand -hex 3 | sed 's/../&:/g; s/:$//')";
 # VLAN, the one that manages the switch included. wanbr0 exists only while the
 # router is in use, so Proxmox refuses to start the VM at any other time, and
 # the unplugged cables (link_down) are there in case somebody makes that bridge.
-vm_args() {  # vm_args <lan mac> <wan mac>
+vm_args() {  # vm_args <lan mac> <wan mac> [wan2 mac]
+    local w2m=${3:-}
     echo --name "$name" --ostype l26 --machine q35 --cpu host --cores 2 \
         --memory "$memory" --scsihw virtio-scsi-pci --serial0 socket --vga serial0 --agent 1 --onboot 0 \
-        --net0 "virtio=$1,bridge=swbr0,tag=1,link_down=1" --net1 "virtio=$2,bridge=wanbr0,link_down=1"
+        --net0 "virtio=$1,bridge=swbr0,tag=1,link_down=1" --net1 "virtio=$2,bridge=wanbr0,link_down=1" \
+        ${w2m:+--net2 "virtio=$w2m,bridge=wanbr1,link_down=1"}
 }
 
 # Containers have numbers too, and so do the other machines of a cluster.
@@ -288,7 +487,7 @@ pick_storage() {
 create() {
     parse "$@"
     [ "$(id -u)" = 0 ] || die "run this as root"
-    local t lm wm pass c
+    local t lm wm w2m='' pass c
     for t in qm sfdisk losetup resize2fs openssl curl; do
         command -v $t >/dev/null || die "$t not found. This runs on the Proxmox host."
     done
@@ -307,10 +506,11 @@ create() {
     confirm "Create it?"
 
     lm=$(mac) wm=$(mac) pass=$(openssl rand -hex 8)
-    prepare_image "$lm" "$wm" "$pass"
+    [ "$wan2" = 1 ] && w2m=$(mac)
+    prepare_image "$lm" "$wm" "$pass" "$w2m"
     say "Creating VM $id"
     # shellcheck disable=SC2046  # no value in there has a space
-    qm create "$id" $(vm_args "$lm" "$wm") || die "could not create the VM"
+    qm create "$id" $(vm_args "$lm" "$wm" "$w2m") || die "could not create the VM"
     made=$id
     qm set "$id" --scsi0 "$storage:0,import-from=$disk,discard=on" --boot order=scsi0 >/dev/null ||
         die "could not put the disk on $storage"
@@ -328,16 +528,17 @@ build() {
     parse "$@"; id=${id:-910} storage=${storage:-local-lvm}
     [ "$(id -u)" = 0 ] || die "run this as root"
     ask_lan
-    local lm wm pass; lm=$(mac) wm=$(mac) pass=$(openssl rand -hex 8); out=${out:-$name.qcow2}
+    local lm wm w2m='' pass; lm=$(mac) wm=$(mac) pass=$(openssl rand -hex 8); out=${out:-$name.qcow2}
+    [ "$wan2" = 1 ] && w2m=$(mac)
     [ ! -e "$out" ] || die "$out exists already"
-    prepare_image "$lm" "$wm" "$pass"
+    prepare_image "$lm" "$wm" "$pass" "$w2m"
     (umask 077; qemu-img convert -O qcow2 "$disk" "$out") || die "could not write $out"
     cat <<EOF
 
 Made $out: $name, $lan, login root / $pass
-It knows its two network cards by these addresses, so keep them:
+It knows its network cards by these addresses, so keep them:
 
-  qm create $id $(vm_args "$lm" "$wm")
+  qm create $id $(vm_args "$lm" "$wm" "$w2m")
   qm set $id --scsi0 $storage:0,import-from=$(readlink -f "$out") --boot order=scsi0
   qm set $id --description $MARK
   encs-switch-vnet router on
@@ -358,8 +559,10 @@ remove() {
 [ -n "${ENCS_SOURCE_ONLY:-}" ] && return 0      # for the tests
 cmd=${1:-}; [ $# -gt 0 ] && shift
 case "$cmd" in
-    create) create "$@" ;;
-    build)  build "$@" ;;
-    remove) remove "$@" ;;
-    *) sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+    create)      create "$@" ;;
+    build)       build "$@" ;;
+    remove)      remove "$@" ;;
+    wan2-config) [ $# -eq 2 ] || die "usage: wan2-config <wan mac> <wan2 mac>"; wan2_config "$1" "$2" ;;
+    wan2-remove) wan2_remove ;;
+    *) sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac
