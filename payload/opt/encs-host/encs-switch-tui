@@ -74,7 +74,7 @@ CFG_DIR = os.environ.get("SW_CFG_DIR", "/etc/encs-switch")
 
 # Single source of truth for the version. scripts/release.sh reads this line
 # to name the tag and the tarball, so keep the literal on one line.
-VERSION = "0.2.5-rc4"
+VERSION = "0.2.5-rc5"
 
 # Where --update looks. Override for a fork or a test repo.
 GITHUB_REPO = os.environ.get("ENCS_REPO", "foureight84/encs5400-almalinux")
@@ -1407,6 +1407,8 @@ def _try(fn, default=None):
 # Only these names are ever removed - a hand-written file is not touched.
 SAVED_FILES = (
     "11-port-settings.xml",
+    "15-lag.xml",
+    "20-vlans.xml",
     "35-stp-global.xml",
     "36-stp-bridge.xml",
     "37-stp-ports.xml",
@@ -1579,7 +1581,14 @@ def save_config(sw, path=CFG_DIR):
         written.append(f)
 
     written += save_extended(sw, path, allports)
+    # No VLAN 1 or no ports means the switch did not answer properly, not that
+    # its last VLAN or LAG is gone.
+    unread = {"20-vlans.xml"} if "1" not in exist else set()
+    if not allports:
+        unread.add("15-lag.xml")
     for stale in SAVED_FILES:
+        if stale in unread:
+            continue
         f = os.path.join(path, stale)
         if f not in written and os.path.exists(f):
             os.unlink(f)
@@ -2484,7 +2493,8 @@ their link for a few seconds so that devices ask for a new address. Going
 back to no router stops the VM and keeps it, with its settings. If GE0/x goes
 straight to a modem, go back with x: that leaves the jacks without an uplink
 instead of putting them on the internet with no firewall. The first
-time, it makes the VM: OpenWrt, about a minute, needs internet on this host.
+time, it makes the VM: OpenWrt, about two minutes, needs internet on this
+host. Its password is shown once, so write it down.
 With the router on, NEVER cable a GE1/x jack to your own network: it would
 hand out addresses there.
 
@@ -3780,7 +3790,7 @@ class UI:
         cut = act == "cut"
         act = "off" if cut else act
         kw = dict(action=act, wan=None, lan=None, manage_from=None,
-                  isolate=False, no_uplink=cut, force=False)
+                  isolate=False, no_uplink=cut, force=False, tui=True)
 
         def go():
             try:
@@ -3792,8 +3802,15 @@ class UI:
                 if act == "on" and not vm:
                     print("\n  There is no router VM yet, so this makes one "
                           "(OpenWrt, 256 MB).")
-                    kw["lan"] = input("  Its address, for the devices behind "
-                                      "it [10.54.0.1/24]: ").strip() or None
+                    print("  The devices on GE1/x get a network of their own. "
+                          "It must differ from\n  the one you have now.")
+                    default, why = vn.lan_default(), True
+                    while why:
+                        kw["lan"], why = vn.lan_address(
+                            input(f"  The router's address in it [{default}]: "
+                                  ).strip() or default)
+                        if why:
+                            print(f"    {why}.")
                     home = vn.home_network()
                     if home and input(f"  Allow its web page from your own "
                                       f"network too, {home}? [Y/n]: "

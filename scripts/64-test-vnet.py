@@ -573,7 +573,7 @@ class RouterWorld(FakeHost):
 
     def address(self, vmid, wait):
         self.step("wait")
-        return "192.0.2.7"
+        return None if "agent" in self.fail else "192.0.2.7"
 
     def vmtext(self, vmid="910"):
         return v.read(os.path.join(self.vmconf, f"{vmid}.conf"))
@@ -675,6 +675,27 @@ def test_router_mode():
         check(h.log == ["build remove --yes --id 910"], "delete")
         check(h.broken == [], "the two were never on together")
 
+    with RouterWorld(vm=False) as h:
+        h.fail = {"agent"}
+        out = h.router("on")
+        check(h.log[-3:] == ["wait", "blink", "wait"],
+              "a new one is not waited for before the ports are ready")
+        check("password is shown above" in out and "https://10.54.0.1" in out,
+              "and it ends with where to go and the password")
+        h.fail = set()
+        real, v.two_sided_guests = v.two_sided_guests, lambda: ["910", "77"]
+        try:
+            out = h.router("off", yes=False, tui=True)
+            check("VM 77" in out and "VM 910 is on" not in out,
+                  "off warns about other VMs, not about the one it stops")
+            check("Switching to" in out and "--yes" not in out,
+                  "the TUI's preview does not talk about --yes")
+            out = h.router("off", tui=True)
+            check("Switching to" not in out and "Done" in out,
+                  "and the plan is not shown twice")
+        finally:
+            v.two_sided_guests = real
+
     with RouterWorld(uplink=None, vm=False) as h:
         h.router("on", lan="10.9.0.1/24", manage_from="192.168.1.0/24")
         check(h.log[0] == "build create --yes --lan 10.9.0.1/24 "
@@ -683,6 +704,52 @@ def test_router_mode():
         check("exists already" in quiet_exit(
             lambda: h.router("on", lan="10.8.0.1/24")),
               "an address for a VM that exists is not ignored")
+
+
+def test_router_address():
+    print("\n== router VM: its address")
+    real = v.run, v.home_network
+    routes = ["default via 192.168.1.1 dev vmbr0 onlink",
+              "169.254.0.0/16 dev sw2363", "blackhole 10.99.0.0/16",
+              "192.168.1.0/24 dev vmbr0 src 192.168.1.57", "172.20.0.0/16 dev x"]
+    v.run = lambda cmd: (0, "\n".join(routes))
+    v.home_network = lambda: "192.168.1.0/24"
+    try:
+        for typed, want in (("10.54.0.1/24", "10.54.0.1/24"),
+                            ("10.60.0.1", "10.60.0.1/24"),
+                            ("10.60.0.0/24", "10.60.0.1/24"),
+                            ("192.168.2.254/24", "192.168.2.254/24")):
+            check(v.lan_address(typed) == (want, None), f"{typed} is fine")
+        for typed, why in (("192.168.1.1/24", "your own router's address"),
+                           ("192.168.1.200", "your own network"),
+                           ("192.168.0.1/16", "your own network"),
+                           ("172.20.3.1/24", "a network this host uses"),
+                           ("8.8.8.8/24", "not a private range"),
+                           ("10.0.0.1/7", "use /24"), ("10.0.0.1/30", "use /24"),
+                           ("10.60.0.255/24", "last address"),
+                           ("10.60.0.1/", "not an address"),
+                           ("banana", "not an address"), ("-x", "not an address")):
+            got = v.lan_address(typed)
+            check(got[0] is None and why in got[1], f"{typed}: {why}")
+        check(v.lan_default() == "10.54.0.1/24", "10.54.0.1 is the default")
+        routes.append("10.54.0.0/24 dev y")
+        check(v.lan_default() == "10.154.0.1/24",
+              "and when that is taken, the next one that is free")
+    finally:
+        v.run, v.home_network = real
+    with RouterWorld(vm=False) as h:
+        run = v.run
+        v.run = lambda cmd: ((0, "\n".join(routes)) if cmd[:2] == ["ip", "-4"]
+                             else run(cmd))
+        try:
+            out = quiet_exit(lambda: h.router("on", lan="192.168.1.1/24"))
+            check("your own router" in out and h.log == [],
+                  "a clash is refused before anything is made")
+            h.router("on")
+            check("--lan 10.154.0.1/24" in h.log[0],
+                  "the free default is the one the VM is made with")
+        finally:
+            v.run = run
 
 
 def test_router_mode_failures():
@@ -1429,7 +1496,8 @@ def main():
                test_uplink_lifecycle,
                test_uplink_after_the_gui_rewrote_the_file,
                test_uplink_refusals, test_uplink_ports, test_mgmt_comment,
-               test_router_mode, test_router_mode_failures,
+               test_router_mode, test_router_address,
+               test_router_mode_failures,
                test_router_which_vm, test_router_interrupted,
                test_router_helpers,
                test_every_stanza_is_labelled, test_prune_backplane_replay,

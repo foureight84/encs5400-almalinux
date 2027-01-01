@@ -995,6 +995,31 @@ def test_config_roundtrip():
               "files are replayed in filename order")
 
 
+def test_deleted_vlans_and_lags_leave_the_save():
+    """Deleting the last VLAN left 20-vlans.xml behind, so the next power-off
+    brought it back (hardware, 2026-12-31). 15-lag.xml had the same hole."""
+    print("the last VLAN and LAG leave the saved files when they are deleted")
+    sw = FakeSwitch()
+    with tempfile.TemporaryDirectory() as d:
+        t.save_config(sw, d)
+        def have():
+            return {f for f in os.listdir(d) if f in ("15-lag.xml",
+                                                      "20-vlans.xml")}
+        check(len(have()) == 2, "both are saved while they exist")
+        real, snap = sw.vlans, sw.port_snapshot
+        sw.vlans = lambda: []
+        t.save_config(sw, d)
+        check("20-vlans.xml" in have(), "an empty answer deletes nothing")
+        sw.vlans = lambda: [v for v in real() if v["VLANID"] in ("1", "2363")]
+        def no_lags():
+            x = snap()
+            return dict(x, ports=[dict(p, LAGID="") for p in x["ports"]])
+        sw.port_snapshot = no_lags
+        out = t.save_config(sw, d)
+        check(have() == set(), "both files are gone after the last one is")
+        check(sum("(removed" in f for f in out) == 2, "and the save says so")
+
+
 def test_every_mode_saves_its_own_vlans():
     """An access port was saved without its VLAN, so a power-off moved it to
     VLAN 1 - past the router that VLAN was there for (hardware, 2026-12-31)."""
@@ -1323,12 +1348,21 @@ def test_vnet_view():
         vn.home_network = lambda: "192.168.1.0/24"
         ui.extra = lambda: {"bridge_up": True}
         ui.prompt = lambda *a, **k: "r"
+        real_run = vn.run
+        vn.run = lambda cmd: (0, "default via 192.168.1.1 dev vmbr0\n"
+                                 "192.168.1.0/24 dev vmbr0\n")
         replies = iter(["", "", "", "yes"])
         builtins.input = lambda *_: next(replies)
         ui.act_vnet_mode()
-        new = ("GE0/0", None, "192.168.1.0/24")
+        new = ("GE0/0", "10.54.0.1/24", "192.168.1.0/24")
         check(asked == [("on", False, *new), ("on", True, *new)],
               "the first time it asks for port, address and web access")
+        asked.clear()
+        replies = iter(["", "192.168.1.1", "banana", "10.60.0.0/24", "", "no"])
+        ui.act_vnet_mode()
+        check([a[3] for a in asked] == ["10.60.0.1/24"],
+              "an address that cannot work is asked for again")
+        vn.run = real_run
         ui.extra = lambda: {"bridge_up": True, "router": vm,
                             "wan": [("GE0/0", "nic0", "link up")]}
         cuts = []
@@ -1841,6 +1875,7 @@ def main():
                test_actions, test_vlan_lists, test_vlan_membership_merges,
                test_mirror_guard_without_ports_view, test_no_empty_set_elements,
                test_guards, test_config_roundtrip,
+               test_deleted_vlans_and_lags_leave_the_save,
                test_every_mode_saves_its_own_vlans,
                test_config_defaults_are_not_saved,
                test_config_extended_roundtrip,

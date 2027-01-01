@@ -1879,6 +1879,7 @@ primitive with different spelling.
 
 | NFVIS | Proxmox |
 |---|---|
+| `wan-br` / `wan2-br` (ports `GE0-0` / `GE0-1`) | `wanbr0`, only while a router VM is on (0.2.5) |
 | `lan-br` (OVS bridge, port `int-LAN`) | one **VLAN-aware bridge on the backplane NIC** |
 | `lan-net` (network on `lan-br`, no VLAN) | attach untagged → switch VLAN 1 → all 8 front ports |
 | network with `vlan 100` | `--netN virtio,bridge=swbr0,tag=100` |
@@ -1886,6 +1887,26 @@ primitive with different spelling.
 
 `encs-switch-vnet` (0.2.0) does both halves and checks they agree. What it emits is deliberately
 ordinary: a `bridge-vlan-aware yes` bridge whose only port is the backplane NIC.
+
+**NFVIS never joins `GE0-0` to the front ports.** They sit on two bridges, and Cisco's guide says
+`lan-br` cannot be changed on an ENCS 5400, so the only way from one to the other is a router VM.
+Our `uplink` joins them directly, which NFVIS could not do. `router on` is the NFVIS layout. Measured
+on a 5412, Proxmox 9.2, 2026-12-31:
+
+- A VM card on `swbr0` with no tag gets VLAN 1 **and 2–4094**, management VLAN 2363 included
+  (`PVE/Network.pm`, `$bridge_add_interface`). With `tag=1` it gets VLAN 1 only, so the router has that.
+- A port keeps reporting its `accessPVID` after that VLAN is deleted, so a saved one can name a VLAN
+  that no longer exists. `save_config` writes 1 then.
+- `save_config` left out `accessPVID` and the trunk fields up to 0.2.5-rc3. A replay then put access
+  ports in VLAN 1. A replay of both kinds now gives back what was saved (`gi6`, access 100 and trunk 1,301).
+- Going from one mode to the other and back: 19 s and 40 s, the device on `GE1/7` changed networks by
+  itself. With the router on, a DHCP request on `vmbr0` is answered by the home router only, and one on
+  `swbr0` by the router VM only.
+- Power cord out with the router on: nothing had to be touched afterwards. Counted from Proxmox
+  answering: VM 900 after 7 s, the router VM after 98 s, its web page after 122 s, switch settings
+  replayed after 143 s, the PoE device's address after 150 s. Live settings equal the saved ones.
+- Deleting the last VLAN and saving left `20-vlans.xml` behind, so a power-off brought the VLAN back.
+  `15-lag.xml` had the same hole. Both are removed now (`SAVED_FILES`), unless the switch gave no answer.
 
 **The management VLAN has to move onto that bridge.** `install.sh` put `sw2363` directly on the
 backplane NIC; once that NIC is a bridge port, a VLAN subinterface *of the NIC* receives nothing —

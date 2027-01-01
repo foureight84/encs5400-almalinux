@@ -107,6 +107,8 @@ it, ENTER assigns a front jack to the selected VLAN. Both print the diff of
 /etc/network/interfaces and write nothing until you confirm; neither runs
 'ifreload -a' for you. R switches between no router and a router VM, and that
 one does go live at once.
+The router VM has a guide of its own, docs/ROUTER.md:
+https://github.com/foureight84/encs5400-almalinux/blob/main/docs/ROUTER.md
 
 The stanzas live in /etc/network/interfaces itself, between markers. Proxmox
 does not read sourced files - its own header says so - so a bridge in

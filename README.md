@@ -31,7 +31,7 @@ Why the LAN ports need any of this is [How it works](#how-it-works).
 | | |
 |---|---|
 | **Get it running** | [Requirements](#requirements) · [Build the image](#build-the-image) · [Deploy on Proxmox](#deploying-on-proxmox) · [Deploy on ESXi](#deploying-on-esxi) |
-| **Use it** | [Managing the switch](#managing-the-switch) · [Link aggregation](#link-aggregation-lag--port-channel) · [VMs on the front ports](#vms-on-the-front-lan-ports) · [Boot ordering](#boot-ordering) · [Updating the tools](#updating-the-host-tools) |
+| **Use it** | [Managing the switch](#managing-the-switch) · [Link aggregation](#link-aggregation-lag--port-channel) · [VMs on the front ports](#vms-on-the-front-lan-ports) · [Router VM](docs/ROUTER.md) · [Boot ordering](#boot-ordering) · [Updating the tools](#updating-the-host-tools) |
 | **Before you trust it** | [Operational warnings](#operational-warnings) · [What has not been tested](#what-has-not-been-tested) |
 | **Reference** | [The front panel](#the-front-panel) · [Copper SFPs](#copper-sfps-a-stopgap-until-linux-has-the-fix) · [Credentials](#credentials) · [How it works](#how-it-works) · [Repository layout](#repository-layout) · [Legal](#legal) · [Credits](#credits) |
 
@@ -690,54 +690,23 @@ encs-switch-vnet router off --yes     # back again; the VM and its settings are 
 encs-switch-vnet router delete --yes  # only after off
 ```
 
-or `R` in the TUI's **vnet** view, which asks a few questions the first time.
-Unlike the other changes there, this one goes live at once. It takes about half
-a minute, or up to two when `GE0/x` gets no address, and the front ports lose
-their link for a few seconds so that devices ask for a new address. If a step
-fails, the old network settings go back and it says so.
+or `R` in the TUI's **vnet** view. The first time, it downloads OpenWrt, makes a
+small VM called `ENCS-OpenWRT` (256 MB of memory, 1 GB of disk) and sets it up.
+Its password is shown once, so write it down.
 
-The first `on` makes the VM: OpenWrt, 256 MB of memory, 1 GB of disk, called
-`ENCS-OpenWRT`. It downloads the official image, checks it, and prints a random
-password **once** — write it down. Choose more with options, which count only
-when the VM is made:
-
-| Option | |
-|---|---|
-| `--lan 10.54.0.1/24` | its address for the devices behind it. This is the default, picked because home routers rarely use it |
-| `--manage-from 192.168.1.0/24` | open its web page and SSH from your own network too |
-| `--isolate` | devices behind it get internet, but cannot reach your network |
-| `--wan GE0/1` | give it the other port. This one works at any time |
-
-It becomes VM 910, or the next free number, on `local-lvm`, or else the first
-storage that takes VM disks. To choose those, its name or extra packages, run
-`encs-router-vm create` first; `encs-router-vm` alone lists the options.
-
-**Reaching it.** From a device on `GE1/x`, open `https://10.54.0.1`. From your
-own network use its `GE0/x` address, which `encs-switch-vnet router` shows, and
-only if you allowed that with `--manage-from`. Your network cannot open
-`10.54.0.1` itself unless your router has a static route for `10.54.0.0/24` to
-that address. `qm terminal 910` always works, `Ctrl+O` leaves it.
+**[docs/ROUTER.md](docs/ROUTER.md) is the guide**: setting it up step by step, the
+first login, reaching devices behind it, every option, and what to do when
+something is wrong. Before you start:
 
 - **Never cable a `GE1/x` port to your own network while the router is on.** It
   hands out addresses on those ports, and would do so for your whole network.
-  `router on` looks for your router behind the front ports and refuses, but it
-  cannot see a cable you plug in later.
-- **Going back to no router with a modem on `GE0/x`** would put every device on
-  the internet with no firewall. Use `router off --no-uplink`, or `x` after `R`.
-- **The two cannot be on at once.** `uplink` refuses while the router is on, and
-  Proxmox cannot start the VM in the other mode.
-- **The VM's notes hold a line the tools find it by**, `encs-openwrt-router`.
-  Keep it there, and remove it from a clone: with two, they refuse to guess.
-- **Back the VM up while the router is on.** In the other mode Proxmox reports
-  `bridge 'wanbr0' does not exist` and skips it, for the same reason that it
-  cannot start it.
-- Front ports in a VLAN other than 1 are not behind the router, and have no way
-  out of their own.
-- If the router goes straight to a modem, your internet goes down whenever this
-  machine does.
-
-Tested on an ENCS 5412: both directions, DHCP and internet for a device on
-`GE1/7`, and a restart of the VM. Not tested: a modem on `GE0/x`.
+- **With a modem on `GE0/x`, go back with `router off --no-uplink`**, or `x`
+  after `R`. Otherwise every device is on the internet with no firewall.
+- **It always installs OpenWrt 25.12.7**, even when a newer one is out, and
+  upgrading OpenWrt inside the VM is untested. Read [OpenWrt version and
+  upgrades](docs/ROUTER.md#openwrt-version-and-upgrades) before you install one.
+- Unlike the other changes in that view, this one goes live at once. If a step
+  fails, the old network settings go back and it says so.
 
 ### Another router
 
@@ -1325,6 +1294,7 @@ docs/
   FINDINGS.md                 the full reverse-engineering writeup
   CONFIG.md                   the /etc/encs-switch/*.xml files, field by field
   ESXI.md                     running it on ESXi instead
+  ROUTER.md                   the router VM: setup, first login, troubleshooting
 ```
 
 `docs/FINDINGS.md` is worth reading if you want the why: how the bootstrap was

@@ -67,6 +67,7 @@ import fcntl
 import functools
 import glob
 import importlib.util
+import io
 import ipaddress
 import json
 import os
@@ -1818,7 +1819,8 @@ def two_sided_guests():
 
 
 def warn_two_sided():
-    for v in two_sided_guests():
+    ours = [vm["id"] for vm in find_routers()]      # these get stopped
+    for v in (v for v in two_sided_guests() if v not in ours):
         warn(f"VM {v} is on {BRIDGE} and on another bridge. If that is a "
              f"router, shut it down first, or it hands out addresses on your "
              f"network")
@@ -1896,6 +1898,18 @@ def refuse_if_router_live():
     if why:
         sys.exit(f"ERROR: an uplink would put a router's DHCP server on your "
                  f"network.\n       {why}")
+
+
+def plan_shown(args):
+    """The TUI asks between the preview and the real thing, on one screen. So
+    the second time the plan is not printed again."""
+    return contextlib.redirect_stdout(io.StringIO()) if (
+        args.yes and getattr(args, "tui", False)) else contextlib.nullcontext()
+
+
+def preview_end(args):
+    if not getattr(args, "tui", False):
+        print("\n  Nothing changed. Re-run with --yes to do it.")
 
 
 def run_to_end(cmd):
@@ -1993,6 +2007,54 @@ def home_network():
         return str(ipaddress.ip_interface(m.group(1)).network) if m else None
     except ValueError:
         return None
+
+
+LAN_DEFAULTS = ("10.54.0.1/24", "10.154.0.1/24", "172.27.54.1/24")
+PRIVATE = [ipaddress.ip_network(n) for n in
+           ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")]
+
+
+def lan_address(typed):
+    """(address/prefix for a new router, None) or (None, what is wrong).
+
+    Checked before anything is made. The same range on both sides of a router
+    leaves it unable to tell which side an address is on.
+    """
+    text = typed.strip() if "/" in typed else f"{typed.strip()}/24"
+    try:
+        a = ipaddress.IPv4Interface(text)
+    except ValueError:
+        return None, f"{typed} is not an address like {LAN_DEFAULTS[0]}"
+    net = a.network
+    if not 8 <= net.prefixlen <= 29:
+        return None, f"/{net.prefixlen} does not work here, use /24"
+    if not any(net.subnet_of(p) for p in PRIVATE):
+        return None, (f"{net} is not a private range. Use one that starts "
+                      f"with 10. or 192.168.")
+    if a.ip == net.network_address:         # a range was typed: take its first
+        a = ipaddress.IPv4Interface(f"{net[1]}/{net.prefixlen}")
+    if a.ip == net.broadcast_address:
+        return None, f"{a.ip} is the last address of {net}, which no device can have"
+    _, routes = run(["ip", "-4", "route", "show"])
+    gw = re.search(r"^default via (\S+)", routes, re.M)
+    if gw and gw.group(1) == str(a.ip):
+        return None, f"{a.ip} is your own router's address. Use another range"
+    for line in routes.splitlines():
+        try:
+            used = ipaddress.ip_network(line.split()[0])
+        except (ValueError, IndexError):
+            continue                        # "default", "blackhole"
+        if used.overlaps(net):
+            what = ("your own network" if str(used) == home_network()
+                    else "a network this host uses")
+            return None, f"{net} overlaps {used}, {what}. Use another range"
+    return str(a), None
+
+
+def lan_default():
+    """The usual address, or the next one that is free here."""
+    return next((d for d in LAN_DEFAULTS if not lan_address(d)[1]),
+                LAN_DEFAULTS[0])
 
 
 def home_macs():
@@ -2119,6 +2181,14 @@ def router_outside_address(vmid, wait):
         time.sleep(3)
 
 
+def wait_for_address(vmid, seconds):
+    """(address or None, False if Ctrl+C said to stop waiting)."""
+    try:
+        return router_outside_address(vmid, seconds), True
+    except KeyboardInterrupt:
+        return None, False
+
+
 @one_at_a_time
 def cmd_router(args):
     """Put a router VM between the front ports and GE0/x, or take it out."""
@@ -2166,6 +2236,12 @@ def router_on(args):
                  f"make. Rename it, or set ENCS_WAN_BRIDGE to another name.")
 
     vm = the_router()
+    if not vm:
+        lan, why = lan_address(args.lan or lan_default())
+        if why:
+            sys.exit(f"ERROR: {why}. Nothing changed.")
+        if args.lan or lan != LAN_DEFAULTS[0]:
+            args.lan = lan
     make = ["--isolate"] if args.isolate else []
     for opt, val in (("--lan", args.lan), ("--manage-from", args.manage_from)):
         make += [opt, val] if val else []
@@ -2206,35 +2282,37 @@ def router_on(args):
 
     new = compose(text, bp, parse_vnets(text), [], [nic])[0]
     label = uplink_label(nic)
-    say("Switching to: router VM")
-    print(f"    GE1/x - switch - {vm['name'] if vm else 'new router VM'} - "
-          f"{label} - your network or modem\n")
-    print(f"  router     {router_name() if vm else 'a new VM, OpenWrt'}")
-    if not vm:
-        print(f"  its address {args.lan or '10.54.0.1/24'}, and it hands out "
-              f"addresses in that range")
-        print(f"  web page   also from "
-              f"{args.manage_from or 'nowhere but behind it'}")
-    print(f"  behind it  {', '.join(map(t.panel_label, inside)) or 'nothing'}")
-    if others:
-        print(f"  not        {', '.join(map(t.panel_label, others))} - in a "
-              f"VLAN of their own, left alone")
-    mates = [u for u in vm_users().get(None, [])
-             if not vm or u.split()[0] != vm["id"]]
-    if mates:
-        print(f"  also       {', '.join(mates)} move behind it, being on "
-              f"{BRIDGE} without a tag")
-    print(f"  outside    {label}, {link_word(nic)}. Nothing else uses it.")
-    print("\n  Devices on those ports lose their connection for a moment and "
-          "get a new address.")
-    warn("from now on, never cable a GE1/x port to your own network: the "
-         "router would hand out addresses there")
+    with plan_shown(args):
+        say("Switching to: router VM")
+        print(f"    GE1/x - switch - {vm['name'] if vm else 'new router VM'} - "
+              f"{label} - your network or modem\n")
+        print(f"  router     {router_name() if vm else 'a new VM, OpenWrt'}")
+        if not vm:
+            print(f"  its address {args.lan or LAN_DEFAULTS[0]}, and it hands out "
+                  f"addresses in that range")
+            print(f"  web page   also from "
+                  f"{args.manage_from or 'nowhere but behind it'}")
+        print(f"  behind it  {', '.join(map(t.panel_label, inside)) or 'nothing'}")
+        if others:
+            print(f"  not        {', '.join(map(t.panel_label, others))} - in a "
+                  f"VLAN of their own, left alone")
+        mates = [u for u in vm_users().get(None, [])
+                 if not vm or u.split()[0] != vm["id"]]
+        if mates:
+            print(f"  also       {', '.join(mates)} move behind it, being on "
+                  f"{BRIDGE} without a tag")
+        print(f"  outside    {label}, {link_word(nic)}. Nothing else uses it.")
+        print("\n  Devices on those ports lose their connection for a moment and "
+              "get a new address.")
+        warn("from now on, never cable a GE1/x port to your own network: the "
+             "router would hand out addresses there")
     if not args.yes:
-        print("\n  Nothing changed. Re-run with --yes to do it.")
+        preview_end(args)
         return 0
     refuse_if_staged(args)
 
-    if not vm:
+    made = not vm
+    if made:
         # Before anything else: this downloads, and it can fail. The VM it
         # makes is off, and has both its cables unplugged.
         say("Making the router VM")
@@ -2272,17 +2350,30 @@ def router_on(args):
         sys.exit(f"ERROR: the router did not start: {out}\n       The "
                  f"front ports have no internet until it does. To go back: "
                  f"encs-switch-vnet router off")
-    print("  started, waiting for it to come up (up to a minute and a half, "
-          "Ctrl+C skips the wait)")
-    try:
-        addr = router_outside_address(vm["id"], 90)
-    except KeyboardInterrupt:
-        addr = None
+    print("  started, waiting for it to come up (Ctrl+C skips the wait)")
+    # It answers DHCP after some 20 seconds. Its address is known only when
+    # its guest agent runs, which a new one has yet to download - and nobody
+    # on the front ports should have to wait for that.
+    addr, patient = wait_for_address(vm["id"], 30)
     blink_ports()
-    print(f"\n  {GREEN}Done.{OFF} The front ports are behind {vm['name']}."
-          + (f" Its address on {label}: {addr}" if addr else
-             f"\n  It has not reported an address on {label} yet. Look with:  "
-             f"encs-switch-vnet router"))
+    if patient and not addr:
+        if made:
+            print(f"  the front ports are ready. {vm['name']} is getting its "
+                  f"packages now, a minute or two the first time")
+        addr, _ = wait_for_address(vm["id"], 180 if made else 45)
+    print(f"\n  {GREEN}Done.{OFF} The front ports are behind {vm['name']}.")
+    lan = (args.lan or LAN_DEFAULTS[0]).split("/")[0] if made else None
+    if lan:
+        print(f"  its web page  https://{lan}  from the front ports")
+    if addr:
+        print(f"  its web page  https://{addr}  from {label}'s network, if "
+              f"that is allowed")
+    else:
+        print(f"  It has not reported an address on {label} yet. Look with:  "
+              f"encs-switch-vnet router")
+    if made:
+        print(f"  {YELLOW}its password is shown above, after 'login', and "
+              f"nowhere else - write it down now{OFF}")
     print(f"  {DIM}back to no router: encs-switch-vnet router off{OFF}")
     return 0
 
@@ -2316,25 +2407,26 @@ def router_off(args):
                  f"make. Nothing changed.")
     new = compose(text, bp, parse_vnets(text), want, [])[0]
 
-    say("Switching to: no router")
-    if nic:
-        print(f"    GE1/x - switch - {uplink_label(nic)} - your network\n")
-        print(f"  The front ports join the network cabled to "
-              f"{uplink_label(nic)}, and get their addresses there.")
-        warn(f"if {uplink_label(nic)} goes straight to a modem, that puts "
-             f"them on the internet with no firewall.\n    In that case use: "
-             f"encs-switch-vnet router off --no-uplink")
-        warn("do not also cable a GE1/x port to that network - two paths "
-             "make a loop")
-        warn_two_sided()
-    else:
-        print("    GE1/x - switch, and no way out\n")
-        print("  The front ports reach each other and this host's VMs only.")
-    if vm:
-        print(f"  {router_name()} is stopped and kept, with its settings, "
-              f"for the next time.")
+    with plan_shown(args):
+        say("Switching to: no router")
+        if nic:
+            print(f"    GE1/x - switch - {uplink_label(nic)} - your network\n")
+            print(f"  The front ports join the network cabled to "
+                  f"{uplink_label(nic)}, and get their addresses there.")
+            warn(f"if {uplink_label(nic)} goes straight to a modem, that puts "
+                 f"them on the internet with no firewall.\n    In that case use: "
+                 f"encs-switch-vnet router off --no-uplink")
+            warn("do not also cable a GE1/x port to that network - two paths "
+                 "make a loop")
+            warn_two_sided()
+        else:
+            print("    GE1/x - switch, and no way out\n")
+            print("  The front ports reach each other and this host's VMs only.")
+        if vm:
+            print(f"  {router_name()} is stopped and kept, with its settings, "
+                  f"for the next time.")
     if not args.yes:
-        print("\n  Nothing changed. Re-run with --yes to do it.")
+        preview_end(args)
         return 0
     refuse_if_staged(args)
 
@@ -2376,9 +2468,10 @@ def router_delete(args):
     if not os.path.exists(ROUTER_TOOL):
         sys.exit(f"ERROR: {ROUTER_TOOL} is not installed - re-run install.sh "
                  f"from the host bundle")
-    say(f"Deleting {router_name()}, with its disk and all its settings")
+    with plan_shown(args):
+        say(f"Deleting {router_name()}, with its disk and all its settings")
     if not args.yes:
-        print("  Nothing changed. Re-run with --yes to do it.")
+        preview_end(args)
         return 0
     return run_to_end([ROUTER_TOOL, "remove", "--yes", "--id", vm["id"]])
 

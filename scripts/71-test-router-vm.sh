@@ -93,6 +93,9 @@ made=900 try "a variable called made" "nothing changed" create --id 920; untouch
     is "made unplugged and off" "$(vm_args aa bb | grep -oE 'link_down=1|onboot 0' | wc -l | tr -d ' ')" 3
     is "only VLAN 1 of the switch" "$(vm_args aa bb | grep -c 'virtio=aa,bridge=swbr0,tag=1,')" 1
     is "first boot sets" "$(grep -cE "hostname='ENCS-OpenWRT'|ipaddr='10.54.0.1/24'|src_ip='192.168.1.0/24'|dest_ip='192.168.0.0/16'" "$T/fb")" 4
+    for d in README.md docs/ROUTER.md; do
+        is "$d names the version it installs" "$(grep -oE 'OpenWrt [0-9]+\.[0-9.]+[0-9]|\*\*[0-9]+\.[0-9]+\.[0-9]+\*\*' "$HERE/../$d" | tr -d '*' | sed 's/OpenWrt //' | sort -u)" "$VER"
+    done
     # shellcheck disable=SC2034
     isolate=0 manage=''; is "nothing opened unless asked" "$(first_boot a b | grep -c 'firewall')" 0
     exit $f
