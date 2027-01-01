@@ -764,8 +764,7 @@ management VM, which reapplies `/etc/encs-switch/*.xml` once the ASIC answers
 after each bootstrap. So the rule is: make the change, then write it out.
 
 ```sh
-# in the TUI:  press  c  for the config view, then  w  to write
-#              ("saving - reading every table, this takes a few seconds ...")
+# in the TUI:  press  w  while the top line says  NOT SAVED
 # or from a shell, same thing:
 encs-switch-tui --save          # capture running config to /etc/encs-switch
 encs-switch-tui --apply         # replay it (what encs-switch-replay does)

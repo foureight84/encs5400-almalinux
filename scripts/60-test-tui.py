@@ -23,6 +23,7 @@ import importlib.util
 import os
 import sys
 import tempfile
+import time
 import xml.etree.ElementTree as ET
 from importlib.machinery import SourceFileLoader
 
@@ -428,6 +429,7 @@ def headless_ui(sw):
     ui.detail, ui.help_scroll = True, 0
     ui.data, ui.last_refresh = {}, 0
     ui.connected, ui.update_tag = True, None
+    ui.watch = t.SaveWatch(sw)
     ui.details = {k: f(ui) for k, f in t.DETAIL_FACTORIES.items()}
     ui.answers = []
     ui.prompt = lambda q, maxlen=12: (ui.answers.pop(0)
@@ -1069,6 +1071,116 @@ def test_every_mode_saves_its_own_vlans():
     check(got["gi0"] == {"switchportModeAdmin": "10", "generalPVID": "30",
                          "generalTaggedVLANs": "100"},
           "a general port is saved as before")
+
+
+def test_save_watch():
+    """The notice must be right, and w must not replace good files with the
+    settings of a switch that lost its own."""
+    print("the TUI says what is not saved, and w saves it")
+    def settle(ui):
+        for _ in range(500):
+            ui.watch.poll()
+            if not ui.watch.thread:
+                return
+            time.sleep(0.01)
+        check(False, "the comparison never ended")
+
+    real = t.CFG_DIR, t.replay_state
+    replay = ["active"]
+    with tempfile.TemporaryDirectory() as d:
+        t.CFG_DIR, t.replay_state = d, lambda: replay[0]
+        try:
+            sw = FakeSwitch()
+            ui = headless_ui(sw)
+            ui.draw = lambda: None
+            w = ui.watch
+            check(not w.unsaved, "nothing is claimed before the first look")
+            settle(ui)
+            check(w.diff and not w.trusted, "no files yet: it differs")
+            check(ui.may_quit(), "but quitting asks only about own changes")
+            check(ui.act_save() and not w.unsaved and not ui.answers,
+                  "the first save needs no question")
+            settle(ui)
+            check(w.diff == [] and w.trusted, "then it is saved")
+
+            # Layout, comments and files that a save does not write.
+            f = os.path.join(d, "20-vlans.xml")
+            body = open(f).read()
+            open(f, "w").write(body.replace("<VLANList", "<!-- mine -->"
+                                            "\n\n   <VLANList"))
+            open(os.path.join(d, "26-backplane-vlans.xml"), "w").write("<x/>")
+            check(t.saved_diff(sw) == [], "comments and own files are no change")
+
+            sw.flush_macs()
+            sw.clear_counters("gi0")
+            w.poll()
+            check(not w.unsaved, "clearing counters is nothing to save")
+
+            vl = sw.vlans()
+            sw.vlans = lambda: [v for v in vl if v["VLANID"] != "100"]
+            sw.vlan("100", False)
+            w.poll()
+            check(w.unsaved, "a change counts at once")
+            settle(ui)
+            check("20-vlans.xml" in w.diff and w.changed, "and is then named")
+            check("VLANs" in map(t.area_name, w.diff), "in plain words")
+            check(not ui.may_quit(), "quitting asks, and ESC stays")
+            ui.answers = ["n"]
+            check(ui.may_quit() and w.unsaved, "n quits without saving")
+            check(ui.act_save() and not w.unsaved,
+                  "a change made here is saved without a question")
+            check(not os.path.exists(f), "the files follow")
+            sw.vlan("100", True)
+            settle(ui)
+            check(not w.unsaved, "a change that is undone is none")
+            sw.vlan("100", True)
+            ui.answers = [""]
+            check(ui.may_quit() and not w.unsaved, "ENTER saves and quits")
+
+            # A change while the thread reads makes its answer worthless.
+            w.touch()
+            w.poll()
+            sw.vlan("100", True)
+            w.thread.join()
+            w.poll()
+            check(w.changed and w.thread, "then it looks again")
+            settle(ui)
+
+            # The switch came back empty, and the files are the good ones.
+            open(f, "w").write(body)
+            for state, word in (("active", "replace"), ("failed", "did not load")):
+                ui, asked = headless_ui(sw), []
+                ui.draw = lambda: None
+                ui.prompt = lambda q, maxlen=12: asked.append(q)
+                replay[0] = state
+                settle(ui)
+                check(ui.watch.unsaved and not ui.act_save()
+                      and word in asked[0] and open(f).read() == body,
+                      f"replay {state}: w asks, and no answer keeps the files")
+                check(len(asked[0]) < 74, "the question fits 80 columns")
+            sw.set_port_admin("gi0", True)
+            settle(ui)
+            check(not ui.act_save() and len(asked) == 2,
+                  "a change on top of that still asks")
+            replay[0] = "activating"
+            check(not ui.act_save() and len(asked) == 2 and ui.msg_bad,
+                  "and while they are being put back it does not save at all")
+
+            replay[0] = "active"
+            get = sw._request
+            def down(*a, **k):
+                raise t.SwitchError("no answer")
+            sw._request = down
+            ui.prompt = lambda q, maxlen=12: "yes"
+            check(not ui.act_save() and "not saved" in ui.msg
+                  and open(f).read() == body, "no answer, nothing written")
+            ui = headless_ui(sw)
+            settle(ui)
+            check(ui.watch.diff is None and not ui.watch.unsaved,
+                  "and nothing is claimed")
+            sw._request = get
+        finally:
+            t.CFG_DIR, t.replay_state = real
 
 
 def test_config_defaults_are_not_saved():
@@ -1860,7 +1972,7 @@ def test_spec_keys():
     globals_ = {k for _, k in t.VIEWS}
     # run() consumes these before a spec ever sees them, so a spec binding
     # one would silently do nothing.
-    reserved = {"q", "j", "k", "i", "r", "\t"}
+    reserved = {"q", "j", "k", "i", "r", "w", "\t"}
     for name, spec in t.SPECS.items():
         clash = set(spec["actions"]) & globals_
         check(not clash, f"{name}: no key clashes with a view hotkey {clash}")
@@ -1876,7 +1988,7 @@ def main():
                test_mirror_guard_without_ports_view, test_no_empty_set_elements,
                test_guards, test_config_roundtrip,
                test_deleted_vlans_and_lags_leave_the_save,
-               test_every_mode_saves_its_own_vlans,
+               test_every_mode_saves_its_own_vlans, test_save_watch,
                test_config_defaults_are_not_saved,
                test_config_extended_roundtrip,
                test_everything_writable_is_replayed, test_vnet_view,

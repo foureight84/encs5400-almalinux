@@ -177,7 +177,7 @@ THE TWO THINGS TO REMEMBER
 1. Config is volatile. The ASIC has no flash. VM restarts are fine — they do
    not power-cycle it — but any real power loss wipes the config back to
    VLAN 1 + 2363 with every front port SHUT and PoE off. Save your config
-   (TUI: c then w) and let encs-switch-replay put it back. Only the areas
+   (TUI: w, while the top line says NOT SAVED) and let encs-switch-replay put it back. Only the areas
    you have actually configured are saved, so a plain L2 switch writes five
    files rather than thirty.
 

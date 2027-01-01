@@ -202,7 +202,7 @@ or `qm set 900 --bios ovmf --efidisk0 local-lvm:0,efitype=4m,pre-enrolled-keys=0
 partition and so no BIOS GRUB; do not switch those to SeaBIOS. Either build a
 new image and import it as a new VM, or stay on OVMF and just lower the
 memory: `qm set 900 --memory 512`. The switch config is on the host in
-`/etc/encs-switch`, not in the VM, so save it (`encs-switch-tui --save`)
+`/etc/encs-switch`, not in the VM, so save it (`w` in `encs-switch-tui`)
 before replacing the VM. To check which image you have, run
 `lsblk -rno PARTTYPE | grep -i 21686148` in the VM: no output means there is
 no BIOS boot partition, so it is an older image.
@@ -864,6 +864,22 @@ Nothing here restarts the bootstrap VM or touches the ASIC, so updating the
 tools is safe on a live switch. A running TUI keeps its old code until you
 quit and relaunch it.
 
+### Going back to an older version
+
+> **0.2.5 makes changes that older versions do not know.** Before you install
+> 0.2.4 or older, undo these two first, with the 0.2.5 tools:
+>
+> 1. **Router VM on?** Switch back to no router: `R` in the vnet view, or
+>    `encs-switch-vnet router off --yes`. The VM is kept. An older version
+>    does not know this mode, and its `init` would take `GE0/x` away from the
+>    router.
+> 2. **`GE0/0` or `GE0/1` set as uplink?** Remove it:
+>    `encs-switch-vnet uplink none --yes --reload`. After that the
+>    front ports have no way out through `GE0/x`.
+
+Then install the older version. Do not save with it if you use VLANs: before
+0.2.5, access and trunk ports are saved without their VLAN.
+
 ---
 
 ## Operational warnings
@@ -888,7 +904,8 @@ never from that log line.
 | VM restart / service restart | survives (no power cycle of the ASIC) |
 | cold power cycle / AC loss | **lost** — back to VLAN 1 + 2363, all ports shut, PoE off, LAGs empty |
 
-Save it (`encs-switch-tui`, `c`, `w`) into `/etc/encs-switch/*.xml` — those
+The TUI says `NOT SAVED` at the top while anything would be lost. Press `w` to
+save it into `/etc/encs-switch/*.xml` — those
 files are the switch's real source of truth, and `encs-switch-replay.service`
 reapplies them after a power loss. **[docs/CONFIG.md](docs/CONFIG.md)** covers
 the file format, the apply ordering, and every enum value, for when you want to

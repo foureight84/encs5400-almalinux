@@ -21,7 +21,7 @@ answers after a boot.
 ## The workflow
 
 ```sh
-encs-switch-tui        # set things up interactively, then press c, then w
+encs-switch-tui        # set things up interactively, then press w to save
 ```
 
 or from a shell:

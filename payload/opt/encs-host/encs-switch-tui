@@ -538,6 +538,9 @@ class Switch:
     def __init__(self, ip=SW_IP, user=SW_USER, password=SW_PASS):
         self.ip, self.user, self.password = ip, user, password
         self.sid = None
+        self.writes = 0         # accepted changes, see post()
+        self.closed = False
+        self.lock = threading.RLock()       # SaveWatch reads from a thread
         self.ctx = ssl.create_default_context()
         self.ctx.check_hostname = False
         self.ctx.verify_mode = ssl.CERT_NONE
@@ -574,6 +577,11 @@ class Switch:
         return self.sid
 
     def logout(self):
+        with self.lock:
+            self.closed = True      # or SaveWatch would log in again
+            self._logout()
+
+    def _logout(self):
         if not self.sid:
             return
         try:
@@ -586,6 +594,17 @@ class Switch:
         self.sid = None
 
     def _request(self, url, data=None, retry=True):
+        """One at a time: the switch is slow, and a session is shared."""
+        try:
+            with self.lock:
+                if self.closed:
+                    raise SwitchError("logged out")
+                return self._send(url, data, retry)
+        finally:
+            if threading.current_thread() is not threading.main_thread():
+                time.sleep(0.05)    # let the screen have its turn
+
+    def _send(self, url, data, retry):
         if not self.sid:
             self.login()
         req = urllib.request.Request(url, headers={"sessionid": self.sid},
@@ -597,7 +616,7 @@ class Switch:
             raise SwitchError(str(e))
         if "not authenticated" in body.lower() and retry:
             self.sid = None
-            return self._request(url, data, retry=False)
+            return self._send(url, data, retry=False)
         return body
 
     def get(self, table):
@@ -605,7 +624,15 @@ class Switch:
         return self._request(f"https://{self.ip}/wcd?{{{table}}}")
 
     def post(self, xml):
-        return self._request(f"https://{self.ip}/wcd?", data=xml.encode("utf8"))
+        body = self._request(f"https://{self.ip}/wcd?",
+                             data=xml.encode("utf8"))
+        # Clearing counters, forgetting learned MACs and the session's own
+        # timeout change nothing that a power-off could lose.
+        if ok(body) and not re.search(
+                r'<(PortStatisticsClear|EWSServiceTable|'
+                r'ForwardingTable action="delete(All)?")', xml):
+            self.writes += 1
+        return body
 
     @staticmethod
     def _rows(body, tag, fields, within=None):
@@ -1596,6 +1623,117 @@ def save_config(sw, path=CFG_DIR):
     return written
 
 
+AREA = {"10-ports.xml": "ports on/off", "15-lag.xml": "link groups",
+        "20-vlans.xml": "VLANs", "25-vlan-ports.xml": "VLANs of the ports",
+        "30-poe.xml": "PoE"}
+
+
+def area_name(f):
+    return AREA.get(f) or re.sub(r"^\d+-|\.xml$", "", f).replace("-", " ")
+
+
+def _content(f):
+    """A saved file without layout and comments. None: there is no such file."""
+    def walk(e):
+        return (e.tag, sorted(e.attrib.items()), (e.text or "").strip(),
+                [walk(c) for c in e])
+    try:
+        return walk(ET.parse(f).getroot())
+    except FileNotFoundError:
+        return None
+    except ET.ParseError:
+        return "unreadable"
+
+
+def saved_diff(sw, path=None):
+    """The files a save would change. Files it does not write, such as
+    26-backplane-vlans.xml, are not compared."""
+    # In memory where possible: a saved RADIUS server includes its secret.
+    ram = "/run" if os.access("/run", os.W_OK) else None
+    with tempfile.TemporaryDirectory(prefix="encs-check-", dir=ram) as d:
+        save_config(sw, d)
+        names = {"10-ports.xml", "25-vlan-ports.xml", "30-poe.xml",
+                 *SAVED_FILES}
+        return [n for n in sorted(names) if _content(os.path.join(d, n))
+                != _content(os.path.join(path or CFG_DIR, n))]
+
+
+def replay_state():
+    """"activating" while the saved settings are being put back after a boot,
+    "failed" when that did not work."""
+    try:
+        return subprocess.run(
+            ["systemctl", "is-active", "encs-switch-replay"],
+            capture_output=True, text=True, check=False).stdout.strip()
+    except OSError:
+        return ""
+
+
+class SaveWatch:
+    """Would what the switch has now survive a power-off?
+
+    Comparing takes some ten seconds of reading, so a thread does it: at the
+    start, and after every change. Until it is done, a change counts as
+    unsaved. Everything here but _check runs on the screen's thread.
+
+    "trusted" means the two were equal at some point, so a difference is
+    something that was changed since. Without that, the difference can just as
+    well be a switch that lost its settings, and saving would lose them for
+    good.
+    """
+    RETRY = 60
+
+    def __init__(self, sw):
+        self.sw = sw
+        self.diff = None            # None: not known
+        self.changed = self.trusted = False
+        self.writes, self.mark, self.done = sw.writes, 0, -1
+        self.when, self.thread, self.result = 0, None, None
+
+    @property
+    def unsaved(self):
+        return bool(self.changed or self.diff)
+
+    def _look(self):
+        if self.sw.writes != self.writes:
+            self.writes, self.changed = self.sw.writes, True
+            self.mark += 1
+
+    def poll(self):
+        self._look()
+        if self.thread and not self.thread.is_alive():
+            self.thread = None
+            mark, diff = self.result
+            self.when = time.time()
+            if mark == self.mark:       # else it changed while we looked
+                self.diff, self.done = diff, mark
+                if diff == []:
+                    self.trusted, self.changed = True, False
+        again = ((self.diff is None or (self.diff and not self.trusted))
+                 and time.time() - self.when > self.RETRY)
+        if not self.thread and (self.done != self.mark or again):
+            self.thread = threading.Thread(target=self._check,
+                                           args=(self.mark,), daemon=True)
+            self.thread.start()
+
+    def _check(self, mark):
+        self.result = mark, None
+        try:
+            self.result = mark, saved_diff(self.sw)
+        except Exception:       # no answer, or not allowed to read the files
+            pass
+
+    def touch(self):
+        """Something outside this session may have changed the switch."""
+        self.mark += 1
+
+    def saved(self):
+        self._look()
+        self.mark += 1          # a check that is under way is out of date
+        self.done, self.diff = self.mark, []
+        self.trusted, self.changed = True, False
+
+
 # ------------------------------------------------- the rest of the config
 # One file per TABLE, not per area. apply_config posts each file as a single
 # request body, and a request body is one <DeviceConfiguration> around one
@@ -2267,8 +2405,8 @@ def stale_vlan_text(ports):
     """Checking comes first: if the power was already off once, the switch has
     the wrong VLANs now, and saving would make that permanent."""
     return (f"{len(ports)} port(s) were saved without their VLAN by an older "
-            f"version. Check each port's VLAN, then save: encs-switch-tui "
-            f"--save")
+            f"version. Check each port's VLAN, then press w in "
+            f"encs-switch-tui to save")
 
 
 def _is_python(path):
@@ -2758,7 +2896,9 @@ credentials reset on power loss, keep it that way."""),
   t               IGMP: static router ports
   y / o           QoS: CoS->queue map / aggregate policer
   a               Mirror: add a source.  L3: static ARP
-  w / a           Config: write / apply
+  w               save: settings that are not saved are lost when the power
+                  goes. The top line says NOT SAVED while there are any.
+  a               Config: apply the saved settings to the switch
   u               Config: check GitHub for a newer release
   r               refresh now (Ports, PoE, Stats and STP also auto-refresh)
   i               toggle the detail panel
@@ -2837,6 +2977,7 @@ class UI:
         self.last_refresh = 0
         self.connected = True
         self.update_tag = None
+        self.watch = SaveWatch(sw)
         # Detail panels that need the view's side tables, not just the row.
         self.details = {k: f(self) for k, f in DETAIL_FACTORIES.items()}
         self._check_update_bg()
@@ -3000,10 +3141,18 @@ class UI:
         # the age was noise. That space now carries the update notice instead.
         note = (f"   UPDATE {self.update_tag} AVAILABLE - Config view, u"
                 if self.update_tag else "")
-        title = f" ENCS 5412 switch  {self.sw.ip}  [{state}]{note} "
+        base = f" ENCS 5412 switch  {self.sw.ip}  [{state}] "
+        unsaved = (" NOT SAVED - w saves " if self.watch.changed
+                   or self.watch.trusted else " DIFFERS FROM SAVED - w "
+                   ) if self.watch.unsaved else ""
+        title = f"{base}{unsaved}{note} "
         attr = curses.A_REVERSE | (0 if self.connected
                                    else curses.color_pair(C_BAD))
         self.s.addnstr(0, 0, title.ljust(w - 1), w - 1, attr)
+        if unsaved and len(base) < w - 1:
+            self.s.addnstr(0, len(base), unsaved, w - 1 - len(base),
+                           curses.A_REVERSE | curses.A_BOLD
+                           | curses.color_pair(C_WARN))
         ver = f" v{VERSION} "
         if len(title) + len(ver) < w:
             self.s.addnstr(0, w - 1 - len(ver), ver, len(ver), attr)
@@ -3048,14 +3197,14 @@ class UI:
             if dh:
                 self.draw_detail(h - dh - 3, h, w)
 
-        common = "   r refresh   i detail   TAB more   ? help   q quit"
+        common = "   w save   r refresh   i detail   TAB more   ? help   q quit"
         keys = {
             "ports": ("SPACE up/shut   g LAG   ENTER settings   z counters"
                       + common),
             "poe": "SPACE PoE on/off   ENTER power limit" + common,
             "vlans": ("n new   d delete   ENTER add a port   N rename"
                       + common),
-            "config": ("w write config   a apply config   u check update   "
+            "config": ("w save   a apply saved   u check update   "
                        "TAB more   ? help   q quit"),
             "stats": "z zero the counters on this port" + common,
             "mac": "f forget learned MACs" + common,
@@ -3335,7 +3484,16 @@ class UI:
     def d_config(self, y, h, w):
         files = sorted(f for f in os.listdir(CFG_DIR)) \
             if os.path.isdir(CFG_DIR) else []
-        body = [
+        w_ = self.watch
+        body = [("H", "NOT SAVED YET" if w_.unsaved else "SAVED"
+                 if w_.diff == [] else "SAVED?")]
+        body += [("T", "  " + x) for x in textwrap.wrap(
+            ", ".join(map(area_name, w_.diff)) if w_.diff
+            else "looking at what changed ..." if w_.unsaved
+            else "everything, it survives a power-off" if w_.diff == []
+            else "comparing the switch with the files ...", 70)]
+        body += [
+            ("T", ""),
             ("H", "WHY THIS MATTERS"),
             ("T", "The ASIC has no flash. Its config lives in RAM and is LOST on a"),
             ("T", "cold power cycle - it comes back as VLAN 1 + 2363 with every"),
@@ -3344,7 +3502,7 @@ class UI:
             ("T", f"These files are the switch's real source of truth: {CFG_DIR}"),
             ("T", ""),
             ("H", "ACTIONS"),
-            ("T", "  w   write ports / LAGs / VLANs + port membership / PoE"),
+            ("T", "  w   save everything that is set on the switch (works in any view)"),
             ("T", "  a   apply every *.xml there, in filename order"),
             ("T", ""),
             ("H", "CURRENT FILES"),
@@ -3652,6 +3810,48 @@ class UI:
         except SwitchError as e:
             self.set_msg(f"{label}: {e}", bad=True)
 
+    def act_save(self):
+        """Write the switch's settings to CFG_DIR. True if that worked."""
+        if not self.watch.trusted \
+                and os.path.exists(os.path.join(CFG_DIR, "10-ports.xml")):
+            replay = replay_state()
+            if replay == "activating":
+                self.set_msg("the saved settings are still being put back "
+                             "after the boot - wait a minute", bad=True)
+                return False
+            ask = ("every port in the right VLAN? an old version lost them. "
+                   "type yes:" if stale_vlan_save() else
+                   "the saved settings did not load at boot - overwrite them? "
+                   "type yes:" if replay == "failed" else
+                   "replace the saved settings with what the switch has now? "
+                   "type yes:" if self.watch.diff != [] else None)
+            if ask and self.prompt(ask) != "yes":
+                self.set_msg("nothing was saved")
+                return False
+        # Some thirty reads, one after the other. Say so, or it looks hung.
+        self.set_msg("saving, this takes a few seconds ...")
+        self.draw()
+        try:
+            n = len(save_config(self.sw, CFG_DIR))
+        except Exception as e:
+            self.set_msg(f"not saved: {e}", bad=True)
+            return False
+        self.watch.saved()
+        self.set_msg(f"saved ({n} files) - it survives a power-off now")
+        return True
+
+    def may_quit(self):
+        """Ask about changes made here that a power-off would lose."""
+        self.watch.poll()
+        if not self.watch.changed:
+            return True
+        a = self.prompt("changes are not saved - save them first? [Y/n], "
+                        "ESC stays:")
+        if a is None:
+            self.set_msg("")
+            return False
+        return a.lower() in ("n", "no") or self.act_save()
+
     def cur(self):
         """The selected row, or None if the view is empty."""
         rows = self.rows()
@@ -3678,6 +3878,7 @@ class UI:
             curses.reset_prog_mode()
             self.s.redrawwin()
             self.s.refresh()
+            self.watch.touch()
 
     # ======================================================= VM networks
     def _vnet(self):
@@ -4945,6 +5146,7 @@ class UI:
     def run(self):
         self.refresh_data()
         while True:
+            self.watch.poll()
             self.draw()
             try:
                 c = self.s.getch()
@@ -4962,7 +5164,8 @@ class UI:
                 elif c == curses.KEY_PPAGE:
                     self.help_scroll = max(0, self.help_scroll - 15)
                 elif c in (ord("q"), 27):
-                    break
+                    if self.may_quit():
+                        break
                 elif c != -1:
                     self.view, self.help_scroll = "ports", 0
                     self.refresh_data()
@@ -4993,7 +5196,10 @@ class UI:
                 self.set_msg("")
                 continue
             if c in (ord("q"), 27):
-                break
+                if self.may_quit():
+                    break
+            elif c == ord("w"):
+                self.act_save()
             elif c == 9:                                      # TAB
                 self.view = "menu"
                 self.set_msg("")
@@ -5077,19 +5283,6 @@ class UI:
                 elif self.prompt(self.vlan_delete_question(vid)) == "yes":
                     self.write(f"delete VLAN {vid}",
                                lambda: self.sw.vlan(vid, False))
-            elif c == ord("w") and self.view == "config":
-                # A full save is ~30 sequential GETs over a link-local
-                # HTTPS session and blocks the UI for a noticeable moment.
-                # Say so first, or it reads as a hang.
-                self.set_msg("saving - reading every table, this takes a "
-                             "few seconds ...")
-                self.draw()
-                try:
-                    fs = save_config(self.sw)
-                    self.set_msg(f"wrote {len(fs)} files: " + ", ".join(
-                        os.path.basename(f) for f in fs))
-                except Exception as e:
-                    self.set_msg(str(e), bad=True)
             elif c == ord("u") and self.view == "config":
                 self.set_msg("checking github ...")
                 self.draw()

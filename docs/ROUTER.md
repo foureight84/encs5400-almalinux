@@ -139,6 +139,9 @@ all its settings.
   'wanbr0' does not exist`, for a backup and when you try to start the VM
   yourself. That is on purpose: a router started by accident would hand out
   addresses on your own network.
+- **Switch to no router before you install an older version of these tools.**
+  Versions before 0.2.5 do not know this mode. See [Going back to an older
+  version](../README.md#going-back-to-an-older-version).
 - **Keep the line `encs-openwrt-router` in the VM's notes.** The tools find the
   VM by it. If you clone the VM, take it out of the clone's notes.
 - **Do not upgrade OpenWrt from its web page yet.** See
