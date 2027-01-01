@@ -29,6 +29,15 @@ the ServeTheHome community thread:
     https://forums.servethehome.com/index.php?threads/127-cisco-encs5412-k9-xeon-d-1557-12-core-32g-ram.42638/
 
 ------------------------------------------------------------------------------
+LINUX KERNEL PATCH
+------------------------------------------------------------------------------
+
+scripts/67-igb-copper-sfp.sh contains a patch for the igb driver of the Linux
+kernel. The patch, and the module built with it, are under the GNU General
+Public License, version 2 only. The driver source is not included here; the
+script downloads it from the Linux stable tree.
+
+------------------------------------------------------------------------------
 THIRD-PARTY SOFTWARE — NOT INCLUDED HERE
 ------------------------------------------------------------------------------
 

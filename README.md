@@ -33,7 +33,7 @@ Why the LAN ports need any of this is [How it works](#how-it-works).
 | **Get it running** | [Requirements](#requirements) · [Build the image](#build-the-image) · [Deploy on Proxmox](#deploying-on-proxmox) · [Deploy on ESXi](#deploying-on-esxi) |
 | **Use it** | [Managing the switch](#managing-the-switch) · [Link aggregation](#link-aggregation-lag--port-channel) · [VMs on the front ports](#vms-on-the-front-lan-ports) · [Boot ordering](#boot-ordering) · [Updating the tools](#updating-the-host-tools) |
 | **Before you trust it** | [Operational warnings](#operational-warnings) · [What has not been tested](#what-has-not-been-tested) |
-| **Reference** | [The front panel](#the-front-panel) · [Credentials](#credentials) · [How it works](#how-it-works) · [Repository layout](#repository-layout) · [Legal](#legal) · [Credits](#credits) |
+| **Reference** | [The front panel](#the-front-panel) · [Copper SFPs](#copper-sfps-a-stopgap-until-linux-has-the-fix) · [Credentials](#credentials) · [How it works](#how-it-works) · [Repository layout](#repository-layout) · [Legal](#legal) · [Credits](#credits) |
 
 ---
 
@@ -923,6 +923,7 @@ hardware rather than code. Grouped by what you would need:
 |---|---|
 | **A second switch** | LAG/LACP negotiation (including the `auto` vs `on` black-hole trap), STP loop breaking, root guard, BPDU guard |
 | **A traffic generator** | Storm-control rate limiting, QoS marking and queueing, policers |
+| **Another copper SFP** | The [stopgap driver](#copper-sfps-a-stopgap-until-linux-has-the-fix) with any module but an FS `SFP-GB-GE-T`, or on any kernel but 7.0.14-15-pve |
 | **A second cable** | A `GE0/x` port with its RJ45 and its SFP cabled at once: which one wins |
 | **Endpoints with IP addresses** | ACL filtering, IGMP snooping, private VLAN isolation, L3 routing and static ARP |
 | **Nothing — just never run** | MAC flush, counter clear, MSTP, DSCP maps, per-port shaping |
@@ -1040,7 +1041,8 @@ link when plugged into a running system, but it did not come back after a power
 cycle, twice out of two. The stock `igb` driver gets stuck switching between
 copper and fibre ([why](docs/FINDINGS.md)), and the RJ45 jack stays dark too
 until you take the module out. **A fibre module works:** a 10G-SR one links at
-1G, including after a full power-off.
+1G, including after a full power-off. If you have to use a copper one, see the
+[stopgap driver](#copper-sfps-a-stopgap-until-linux-has-the-fix).
 
 To give the front ports a way out through one of these, see
 [An uplink for the front ports](#an-uplink-for-the-front-ports).
@@ -1059,6 +1061,45 @@ screen /dev/cu.usbserial-XXXX 115200   # macOS
 ```
 
 ---
+
+### Copper SFPs: a stopgap until Linux has the fix
+
+> **Status: waiting for the Linux developers.** The bug and a patch were sent to
+> them on 2027-01-01 ("igb: I350 with MAS never links with a copper SFP, resets
+> in a loop", on [the netdev list](https://lore.kernel.org/netdev/)). Nobody has
+> reviewed it yet. They may change it or turn it down, and after that it still
+> has to reach a Proxmox kernel, which can take months.
+
+Until then, this script builds a patched copy of the driver on your Proxmox
+host. **You only need it for a copper (RJ45) SFP in `GE0/0` or `GE0/1`.** The
+RJ45 jack next to it runs at the same speed and needs nothing, so use that if
+you can.
+
+```sh
+curl -fsSLO https://raw.githubusercontent.com/foureight84/encs5400-almalinux/main/scripts/67-igb-copper-sfp.sh
+bash 67-igb-copper-sfp.sh install    # builds it, used from the next power-on
+encs-igb-sfp start                   # or use it now: GE0/x drops for ~15 s
+encs-igb-sfp status
+encs-igb-sfp remove                  # back to the normal driver
+```
+
+- **Only `GE0/0` and `GE0/1` are changed.** `MGMT` stays on the normal driver, so
+  you can still reach Proxmox if something goes wrong.
+- **Kernel updates are handled.** After an update it builds itself for the new
+  kernel. That needs internet access. If it cannot, the update still finishes
+  and the normal driver is used, so a copper SFP stops working. To fix that, run
+  `encs-igb-sfp build-missing` and then `encs-igb-sfp start`.
+- **If a start hangs,** power off and on. The next start skips the patched
+  driver. You can also add `encs.noigbsfp` to the kernel command line.
+- It installs a compiler and the kernel headers, and it does not work with
+  Secure Boot on.
+- Take copper SFPs out before you run `remove`, and remove it once your kernel
+  has the fix.
+
+The patch was tested with one module (FS `SFP-GB-GE-T`) on one ENCS 5412 and
+kernel 7.0.14-15-pve, including a full power-off. It also builds for 6.8, 6.14,
+6.17 and 7.3, but has not been run on those. How it was found is in
+[docs/FINDINGS.md §4d](docs/FINDINGS.md).
 
 ## Credentials
 
@@ -1190,6 +1231,8 @@ scripts/
   60-test-tui.py              offline tests for the TUI and the config files
   64-test-vnet.py             offline tests for encs-switch-vnet
   66-test-esxi.py             offline tests for the ESXi bundle (fake esxcli)
+  67-igb-copper-sfp.sh        stopgap igb driver for copper SFPs in GE0/x (Proxmox)
+  68-test-igb-copper-sfp.sh   offline tests for it
   release.sh                  package + publish the host tools and this build tree to GitHub
 kickstart/ks-encs.cfg         the kickstart, heavily commented
 payload/                      our code, installed into the image

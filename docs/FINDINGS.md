@@ -557,8 +557,19 @@ for one. With both changed, the same FS module linked on every driver start, 6 o
 (2.3 s) and 3 of 3 in `GE0/1` (2.8 s), with no media change; 20500 pings through it had no loss. The
 RJ45 jacks and the fibre module still work with the patch, and pulling the SFP hands the port back to
 the jack in about 20 s. After one real AC power cycle with the patch loaded before networking, the
-module in `GE0/1` linked 13 s into the boot, untouched, where the stock driver had failed twice. It
-was a test build for one kernel and is not shipped.
+module in `GE0/1` linked 13 s into the boot, untouched, where the stock driver had failed twice.
+
+**The patch is waiting for upstream.** It was sent to the `intel-wired-lan` and `netdev` lists on
+2027-01-01 as "igb: I350 with MAS never links with a copper SFP, resets in a loop". Until a Proxmox
+kernel has a fix, `scripts/67-igb-copper-sfp.sh` builds the patched driver as a separate module and
+moves only `GE0/0` and `GE0/1` to it. It fetches the igb source for the running kernel from the
+stable tree and applies the patch without fuzz, so once upstream changes that code it stops applying
+and the stock driver is used. The same patch applies to 6.8 through 7.3.
+
+The script was run on the 5412 with the FS module in `GE0/1`. With the stock `igb`, `unbind`/`bind` of
+`0000:02:00.1` brought the loop back 2 of 2 times (15 and 17 media changes in 10 s, no link), so a
+power-off is not needed to reproduce it. After `encs-igb-sfp start` the same module linked in 2.7 s
+and passed 20000 pings without loss. `remove` put both ports back on `igb`.
 
 What is not known is why the first test failed. It was on kernel 6.8.12-41-pve; it may be the
 kernel, or the port may have been read while administratively down, which looks identical to a dead

@@ -60,6 +60,7 @@ for f in "$ROOT"/scripts/*.py; do python3 -m py_compile "$f" || die "$(basename 
 say "Running the offline test suite"
 python3 "$HERE/60-test-tui.py" || die "offline tests failed - not releasing"
 python3 "$HERE/64-test-vnet.py" || die "vnet tests failed - not releasing"
+bash "$HERE/68-test-igb-copper-sfp.sh" || die "copper SFP script tests failed - not releasing"
 
 if git -C "$ROOT" rev-parse "$TAG" >/dev/null 2>&1; then
     die "tag $TAG already exists - bump VERSION in $TUI first"
