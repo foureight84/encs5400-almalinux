@@ -40,7 +40,7 @@ is "patch touches one file" "$(patch_text | grep -c '^diff --git')" 1
 is "patch hunks match their headers" "$(patch_text | awk '
     /^@@/ { if (n && (o || w)) b++; split($2,a,","); split($3,c,","); o=a[2]; w=c[2]; n++; next }
     n && /^ /  { o--; w-- }  n && /^-/ { o-- }  n && /^\+/ { w-- }
-    END { if (o || w) b++; print n+0 " hunks, " b+0 " wrong" }')" "3 hunks, 0 wrong"
+    END { if (o || w) b++; print n+0 " hunks, " b+0 " wrong" }')" "11 hunks, 0 wrong"
 is "patch keeps its tabs" "$(patch_text | grep -cE '^[-+ ] {4,}')" 0
 
 echo "$ok passed, $bad failed"

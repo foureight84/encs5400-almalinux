@@ -7,10 +7,13 @@
 #   encs-igb-sfp status
 #   encs-igb-sfp remove                  # back to the normal driver
 #
-# THIS IS A STOPGAP. The fix was sent to the Linux developers on 2027-01-01 and
-# is waiting for review. Nobody upstream has accepted it yet:
+# THIS IS A STOPGAP. v1 of the fix was sent to the Linux developers on
+# 2027-01-01; v2 (addressing sashiko-bot review feedback on intel-wired-lan)
+# was sent as [PATCH iwl-net v2] on 2027-01-01 and is waiting for review:
 #   https://lore.kernel.org/netdev/  "igb: I350 with MAS never links with a
 #   copper SFP, resets in a loop"
+# Nobody upstream has accepted it yet, and v2 has not yet been re-tested on
+# hardware (v1 was tested on 7.0.14-15-pve with FS SFP-GB-GE-T).
 # You do not need this for the RJ45 jacks or for fibre SFPs.
 #
 # The stock igb driver mistakes a copper SFP for its own RJ45 side and resets
@@ -293,58 +296,188 @@ remove_it() {
 patch_text() {
     cat <<'PATCH'
 diff --git a/drivers/net/ethernet/intel/igb/igb_main.c b/drivers/net/ethernet/intel/igb/igb_main.c
-index b2efa0a..13f7e10 100644
 --- a/drivers/net/ethernet/intel/igb/igb_main.c
 +++ b/drivers/net/ethernet/intel/igb/igb_main.c
-@@ -2044,6 +2044,24 @@ static void igb_check_swap_media(struct igb_adapter *adapter)
+@@ -2031,6 +2031,12 @@ static void igb_power_down_link(struct igb_adapter *adapter)
+ 		igb_shutdown_serdes_link_82575(&adapter->hw);
+ }
+ 
++static bool igb_is_internal_copper(const struct e1000_hw *hw)
++{
++	return hw->phy.media_type == e1000_media_type_copper &&
++	       !hw->dev_spec._82575.sgmii_active;
++}
++
+ /**
+  * igb_check_swap_media -  Detect and switch function for Media Auto Sense
+  * @adapter: address of the board private structure
+@@ -2038,29 +2044,39 @@ static void igb_power_down_link(struct igb_adapter *adapter)
+ static void igb_check_swap_media(struct igb_adapter *adapter)
+ {
+ 	struct e1000_hw *hw = &adapter->hw;
+-	u32 ctrl_ext, connsw;
++	bool is_internal_copper;
+ 	bool swap_now = false;
++	u32 ctrl_ext, connsw;
+ 
  	ctrl_ext = rd32(E1000_CTRL_EXT);
  	connsw = rd32(E1000_CONNSW);
  
-+	/* A copper SFP is reported as copper, but it is on the SerDes side, so
-+	 * it is already the alternate media. Leave it alone: a swap resets the
-+	 * port, which finds the same module and ends up back here. Without a
-+	 * signal for a few checks the module may have been removed, and then
-+	 * the swap is what gets us back to the internal PHY.
++	/* An SGMII copper SFP reports e1000_media_type_copper, but it sits
++	 * on the SerDes side of the port, so it is already the alternate
++	 * media. Treat it like fiber/serdes so we wait for copper_tries
++	 * before swapping back to the internal copper PHY instead of looping
++	 * in the copper-to-serdes path.
 +	 */
-+	if (hw->phy.media_type == e1000_media_type_copper &&
-+	    hw->dev_spec._82575.module_plugged) {
-+		if (connsw & E1000_CONNSW_SERDESD) {
-+			adapter->copper_tries = 0;
-+			return;
-+		}
-+		if (adapter->copper_tries < 4) {
-+			adapter->copper_tries++;
-+			return;
-+		}
-+	}
++	is_internal_copper = igb_is_internal_copper(hw);
 +
  	/* need to live swap if current media is copper and we have fiber/serdes
  	 * to go to.
  	 */
-@@ -5580,9 +5598,12 @@ static void igb_watchdog_task(struct work_struct *work)
+ 
+-	if ((hw->phy.media_type == e1000_media_type_copper) &&
++	if (is_internal_copper &&
+ 	    (!(connsw & E1000_CONNSW_AUTOSENSE_EN))) {
+ 		swap_now = true;
+-	} else if ((hw->phy.media_type != e1000_media_type_copper) &&
++	} else if (!is_internal_copper &&
+ 		   !(connsw & E1000_CONNSW_SERDESD)) {
+ 		/* copper signal takes time to appear */
+ 		if (adapter->copper_tries < 4) {
+-			adapter->copper_tries++;
++			WRITE_ONCE(adapter->copper_tries,
++				   adapter->copper_tries + 1);
+ 			connsw |= E1000_CONNSW_AUTOSENSE_CONF;
+ 			wr32(E1000_CONNSW, connsw);
+ 			return;
+ 		} else {
+-			adapter->copper_tries = 0;
++			WRITE_ONCE(adapter->copper_tries, 0);
+ 			if ((connsw & E1000_CONNSW_PHYSD) &&
+ 			    (!(connsw & E1000_CONNSW_PHY_PDN))) {
+ 				swap_now = true;
+@@ -2068,6 +2084,8 @@ static void igb_check_swap_media(struct igb_adapter *adapter)
+ 				wr32(E1000_CONNSW, connsw);
+ 			}
+ 		}
++	} else if (!is_internal_copper) {
++		WRITE_ONCE(adapter->copper_tries, 0);
+ 	}
+ 
+ 	if (!swap_now)
+@@ -2075,19 +2093,21 @@ static void igb_check_swap_media(struct igb_adapter *adapter)
+ 
+ 	switch (hw->phy.media_type) {
+ 	case e1000_media_type_copper:
+-		netdev_info(adapter->netdev,
+-			"MAS: changing media to fiber/serdes\n");
+-		ctrl_ext |=
+-			E1000_CTRL_EXT_LINK_MODE_PCIE_SERDES;
+-		adapter->flags |= IGB_FLAG_MEDIA_RESET;
+-		adapter->copper_tries = 0;
+-		break;
++		if (is_internal_copper) {
++			netdev_info(adapter->netdev,
++				    "MAS: changing media to fiber/serdes\n");
++			ctrl_ext |=
++				E1000_CTRL_EXT_LINK_MODE_PCIE_SERDES;
++			adapter->flags |= IGB_FLAG_MEDIA_RESET;
++			WRITE_ONCE(adapter->copper_tries, 0);
++			break;
++		}
++		fallthrough;
+ 	case e1000_media_type_internal_serdes:
+ 	case e1000_media_type_fiber:
+ 		netdev_info(adapter->netdev,
+ 			"MAS: changing media to copper\n");
+-		ctrl_ext &=
+-			~E1000_CTRL_EXT_LINK_MODE_PCIE_SERDES;
++		ctrl_ext &= ~E1000_CTRL_EXT_LINK_MODE_MASK;
+ 		adapter->flags |= IGB_FLAG_MEDIA_RESET;
+ 		break;
+ 	default:
+@@ -2253,7 +2273,7 @@ static void igb_enable_mas(struct igb_adapter *adapter)
+ 	u32 connsw = rd32(E1000_CONNSW);
+ 
+ 	/* configure for SerDes media detect */
+-	if ((hw->phy.media_type == e1000_media_type_copper) &&
++	if (igb_is_internal_copper(hw) &&
+ 	    (!(connsw & E1000_CONNSW_SERDESD))) {
+ 		connsw |= E1000_CONNSW_ENRGSRC;
+ 		connsw |= E1000_CONNSW_AUTOSENSE_EN;
+@@ -2294,6 +2314,8 @@ void igb_reset(struct igb_adapter *adapter)
+ 	struct e1000_fc_info *fc = &hw->fc;
+ 	u32 pba, hwm;
+ 
++	WRITE_ONCE(adapter->copper_tries, 0);
++
+ 	/* Repartition Pba for greater than 9k mtu
+ 	 * To take effect CTRL.RST is required.
+ 	 */
+@@ -5580,9 +5602,11 @@ static void igb_watchdog_task(struct work_struct *work)
  			link = false;
  	}
  
 -	/* Force link down if we have fiber to swap to */
-+	/* Force link down if we have fiber to swap to. A copper SFP is already
-+	 * using that side of the port.
++	/* Force link down if we have fiber to swap to. An SGMII PHY or copper
++	 * SFP is already using that side of the port.
 +	 */
  	if (adapter->flags & IGB_FLAG_MAS_ENABLE) {
 -		if (hw->phy.media_type == e1000_media_type_copper) {
-+		if (hw->phy.media_type == e1000_media_type_copper &&
-+		    !hw->dev_spec._82575.module_plugged) {
++		if (igb_is_internal_copper(hw)) {
  			connsw = rd32(E1000_CONNSW);
  			if (!(connsw & E1000_CONNSW_AUTOSENSE_EN))
  				link = 0;
-@@ -5601,6 +5622,8 @@ static void igb_watchdog_task(struct work_struct *work)
+@@ -5601,6 +5625,8 @@ static void igb_watchdog_task(struct work_struct *work)
  		if (!netif_carrier_ok(netdev)) {
  			u32 ctrl;
  
-+			adapter->copper_tries = 0;
++			WRITE_ONCE(adapter->copper_tries, 0);
 +
  			hw->mac.ops.get_speed_and_duplex(hw,
  							 &adapter->link_speed,
  							 &adapter->link_duplex);
+@@ -5710,8 +5736,9 @@ no_wait:
+ 					return;
+ 				}
+ 			}
+-			pm_schedule_suspend(netdev->dev.parent,
+-					    MSEC_PER_SEC * 5);
++			if (!adapter->copper_tries)
++				pm_schedule_suspend(netdev->dev.parent,
++						    MSEC_PER_SEC * 5);
+ 
+ 		/* also check for alternate media here */
+ 		} else if (!netif_carrier_ok(netdev) &&
+@@ -5722,6 +5749,9 @@ no_wait:
+ 				/* return immediately */
+ 				return;
+ 			}
++			if (!adapter->copper_tries)
++				pm_schedule_suspend(netdev->dev.parent,
++						    MSEC_PER_SEC * 5);
+ 		}
+ 	}
+ 
+@@ -9658,9 +9688,17 @@ static int igb_runtime_idle(struct device *dev)
+ {
+ 	struct net_device *netdev = dev_get_drvdata(dev);
+ 	struct igb_adapter *adapter = netdev_priv(netdev);
++	struct e1000_hw *hw = &adapter->hw;
+ 
+-	if (!igb_has_link(adapter))
++	if (!igb_has_link(adapter)) {
++		if (!test_bit(__IGB_DOWN, &adapter->state) &&
++		    (adapter->flags & IGB_FLAG_MAS_ENABLE) &&
++		    !igb_is_internal_copper(hw) &&
++		    (READ_ONCE(adapter->copper_tries) ||
++		     !(rd32(E1000_CONNSW) & E1000_CONNSW_SERDESD)))
++			return -EBUSY;
+ 		pm_schedule_suspend(dev, MSEC_PER_SEC * 5);
++	}
+ 
+ 	return -EBUSY;
+ }
 PATCH
 }
 
